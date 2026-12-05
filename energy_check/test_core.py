@@ -1,0 +1,350 @@
+"""Test della logica di confronto: `pytest test_core.py`"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from core import (DEFAULT_CONSUMPTION, backtest, backtest_table, compare, fmt_it, load_customers, load_suppliers,
+                  opportunities_table, parse_commodity, parse_number, parse_price_type, prepare_customers,
+                  prepare_suppliers, results_table, results_workbook, sample_customers_raw, sample_suppliers_raw,
+                  sample_workbook, template_workbook)
+from core.loader import parse_month
+
+TODAY = "2026-12-04"
+
+
+def cust(rows, **extra):
+    """rows: (tipo, nome, cognome, fisso/var, prezzo, consumo); extra: colonne opzionali per riga, es. CCV=[..]"""
+    raw = pd.DataFrame(rows, columns=["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo", "Consumo annuo"])
+    for k, v in extra.items():
+        raw[k] = v
+    return prepare_customers(raw).data
+
+
+def sup(rows, **extra):
+    raw = pd.DataFrame(rows, columns=["Luce/Gas", "Fornitore", "Fisso/Variabile", "Prezzo"])
+    for k, v in extra.items():
+        raw[k] = v
+    return prepare_suppliers(raw).data
+
+
+def run(c, s, **kw):
+    kw.setdefault("today", TODAY)
+    return compare(c, s, **kw)
+
+
+# ---------------------------- normalizzazione -------------------------------
+
+@pytest.mark.parametrize("raw,expected", [
+    (0.125, 0.125), ("0,125", 0.125), ("€ 0,125/kWh", 0.125), ("1.234,56", 1234.56),
+    ("1,234.56", 1234.56), ("0.5", 0.5), (" 0,59 ", 0.59), ("", np.nan), (None, np.nan), ("abc", np.nan),
+])
+def test_parse_number(raw, expected):
+    got = parse_number(raw)
+    assert (np.isnan(got) and np.isnan(expected)) or got == pytest.approx(expected)
+
+
+def test_parse_types():
+    assert [parse_commodity(x) for x in ["Luce", "LUCE ", "Energia Elettrica", "EE", "gas", "Gas naturale", "Metano", "x", None]] \
+        == ["LUCE", "LUCE", "LUCE", "LUCE", "GAS", "GAS", "GAS", None, None]
+    assert [parse_price_type(x) for x in ["Fisso", "FISSA", "fix", "Variabile", "indicizzato", "var", "boh", ""]] \
+        == ["FISSO", "FISSO", "FISSO", "VARIABILE", "VARIABILE", "VARIABILE", None, None]
+
+
+def test_parse_month():
+    assert parse_month(pd.Timestamp("2026-12-01")) == pd.Timestamp("2026-12-01")
+    assert parse_month("01/12/2026") == pd.Timestamp("2026-12-01")
+    assert parse_month("12/2026") == pd.Timestamp("2026-12-01")
+    assert parse_month(46357) == pd.Timestamp("2026-12-01")        # numero seriale di Excel
+    assert pd.isna(parse_month("")) and pd.isna(parse_month(None)) and pd.isna(parse_month("boh"))
+
+
+def test_headers_flexible():
+    raw = pd.DataFrame([["Luce", "Mario", "Rossi", "Fisso", "0,14"]],
+                       columns=[" LUCE / GAS ", "nome", "COGNOME", "Prezzo fisso/variabile", "Prezzo Fisso"])
+    res = prepare_customers(raw)
+    assert len(res.data) == 1 and res.data.iloc[0]["PREZZO"] == pytest.approx(0.14)
+    assert res.columns["TIPO_PREZZO"] == "Prezzo fisso/variabile" and res.columns["PREZZO"] == "Prezzo Fisso"
+
+
+def test_user_template_columns_are_all_recognized():
+    c = prepare_customers(sample_customers_raw())
+    assert set(c.columns) == {"TIPO", "NOME", "COGNOME", "TIPO_PREZZO", "PREZZO", "CCV", "FORNITORE", "DURATA",
+                              "MESE_INIZIO", "EROGAZIONE", "INFO", "TIPO_PREZZO_PREC", "PREZZO_PREC", "CCV_PREC",
+                              "FORNITORE_PREC"}
+    s = prepare_suppliers(sample_suppliers_raw())
+    assert set(s.columns) == {"TIPO", "FORNITORE", "OFFERTA", "TIPO_PREZZO", "PREZZO", "CCV", "DURATA", "EROGAZIONE", "INFO"}
+
+
+def test_missing_columns_message():
+    with pytest.raises(ValueError, match="mancano le colonne: Cognome"):
+        prepare_customers(pd.DataFrame(columns=["Luce/Gas", "Nome", "Fisso/Variabile", "Prezzo"]))
+
+
+def test_bad_rows_are_reported_not_fatal():
+    raw = pd.DataFrame([
+        ["Luce", "Mario", "Rossi", "Fisso", 0.14],
+        ["Petrolio", "A", "B", "Fisso", 0.1],            # tipo sconosciuto: scartata
+        ["Gas", "C", "D", "Fisso", None],                # prezzo vuoto: tenuta, risulterà non confrontabile
+        ["Gas", "E", "F", "Variabile", None],            # idem
+        ["Gas", "G", "H", "Fisso", "n.d."],              # prezzo illeggibile: scartata
+        ["Luce", "I", "L", "Fisso", -1],                 # prezzo negativo: scartata
+    ], columns=["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo"])
+    res = prepare_customers(raw)
+    assert list(res.data["RIGA"]) == [2, 4, 5]
+    assert list(res.issues["Riga"]) == [3, 6, 7]
+    assert res.n_rows == 6
+
+
+def test_contract_expiry_from_start_month_and_duration():
+    c = cust([("Luce", "A", "B", "Fisso", 0.1, None)], **{"Mese prima fornitura": [pd.Timestamp("2025-02-01")],
+                                                         "Durata contratto in mesi": [24]})
+    assert c.iloc[0]["SCADENZA"] == pd.Timestamp("2027-02-01")
+    c2 = cust([("Luce", "A", "B", "Fisso", 0.1, None)], **{"Durata contratto in mesi": [24]})
+    assert pd.isna(c2.iloc[0]["SCADENZA"])                          # senza data di inizio non si calcola
+
+
+# ------------------------------- confronto ----------------------------------
+
+def test_cheaper_supplier_triggers_alert():
+    c = cust([("Luce", "Mario", "Rossi", "Fisso", 0.15, 2000)])
+    s = sup([("Luce", "Alfa", "Fisso", 0.12), ("Luce", "Beta", "Fisso", 0.14), ("Luce", "Gamma", "Fisso", 0.16)])
+    r = run(c, s)
+    row = r.customers.iloc[0]
+    assert row.ESITO == "ALERT" and row.MIGLIOR_FORNITORE == "Alfa"
+    assert row.N_CONVENIENTI == 2
+    assert row.RISPARMIO_UNITARIO == pytest.approx(0.03)
+    assert row.RISPARMIO_PCT == pytest.approx(20.0)
+    assert row.RISPARMIO_ANNUO == pytest.approx(60.0)
+    assert len(r.alternatives) == 2 and r.summary["n_alert"] == 1
+
+
+def test_equal_price_is_not_an_alert():
+    r = run(cust([("Gas", "A", "B", "Fisso", 0.50, None)]), sup([("Gas", "Alfa", "Fisso", 0.50)]))
+    assert r.customers.iloc[0].ESITO == "OK"
+
+
+def test_cheapest_already_ok():
+    r = run(cust([("Luce", "A", "B", "Fisso", 0.10, None)]), sup([("Luce", "Alfa", "Fisso", 0.12)]))
+    assert r.customers.iloc[0].ESITO == "OK" and r.summary["n_alert"] == 0
+    assert r.customers.iloc[0].PREZZO_MIN_CONFRONTABILE == pytest.approx(0.12)
+
+
+def test_commodity_and_price_type_must_match():
+    c = cust([("Luce", "A", "B", "Fisso", 0.15, None)])
+    s = sup([("Gas", "Alfa", "Fisso", 0.01), ("Luce", "Beta", "Variabile", 0.01)])
+    assert run(c, s).customers.iloc[0].ESITO == "ND"                    # nessuna offerta luce fisso
+    r2 = run(c, s, same_price_type=False)
+    assert r2.customers.iloc[0].ESITO == "ALERT"                        # senza vincolo vale la luce variabile
+    assert r2.customers.iloc[0].MIGLIOR_FORNITORE == "Beta"             # ma mai il gas
+
+
+def test_missing_price_is_not_comparable():
+    c = cust([("Luce", "A", "B", "Variabile", None, None), ("Luce", "C", "D", "Fisso", None, None)])
+    r = run(c, sup([("Luce", "Alfa", "Variabile", 0.1), ("Luce", "Alfa", "Fisso", 0.1)]))
+    assert list(r.customers["ESITO"]) == ["ND", "ND"] and "non indicato" in r.customers.iloc[0].NOTE
+
+
+def test_threshold():
+    c = cust([("Luce", "A", "B", "Fisso", 0.100, None)])
+    s = sup([("Luce", "Alfa", "Fisso", 0.098)])  # -2%
+    assert run(c, s, min_saving_pct=0).customers.iloc[0].ESITO == "ALERT"
+    assert run(c, s, min_saving_pct=2).customers.iloc[0].ESITO == "ALERT"   # esattamente 2%
+    assert run(c, s, min_saving_pct=5).customers.iloc[0].ESITO == "OK"
+
+
+def test_annual_saving_needs_a_consumption():
+    c = cust([("Luce", "A", "B", "Fisso", 0.15, None)])
+    s = sup([("Luce", "Alfa", "Fisso", 0.10)])
+    r = run(c, s)                                                       # nessuna ipotesi: niente stima in euro
+    assert np.isnan(r.customers.iloc[0].RISPARMIO_ANNUO) and np.isnan(r.summary["risparmio_annuo"])
+    r = run(c, s, default_consumption={"LUCE": 3000, "GAS": 0})         # con ipotesi: 0,05 x 3000
+    row = r.customers.iloc[0]
+    assert row.RISPARMIO_ANNUO == pytest.approx(150) and bool(row.CONSUMO_STIMATO)
+    assert r.summary["n_alert_consumo_ipotizzato"] == 1
+
+
+def test_customer_consumption_beats_hypothesis():
+    c = cust([("Luce", "A", "B", "Fisso", 0.15, 1000)])
+    r = run(c, sup([("Luce", "Alfa", "Fisso", 0.10)]), default_consumption={"LUCE": 3000})
+    row = r.customers.iloc[0]
+    assert row.RISPARMIO_ANNUO == pytest.approx(50) and not bool(row.CONSUMO_STIMATO)
+
+
+def test_offers_count_customers():
+    c = cust([("Luce", "A", "B", "Fisso", 0.15, None), ("Luce", "C", "D", "Fisso", 0.11, None),
+              ("Luce", "E", "F", "Fisso", 0.09, None)])
+    r = run(c, sup([("Luce", "Alfa", "Fisso", 0.10)]))
+    assert r.offers.iloc[0].N_CLIENTI_CONVENIENTI == 2 and r.offers.iloc[0].N_CLIENTI_CONFRONTABILI == 3
+    assert list(r.customers["ESITO"]) == ["ALERT", "ALERT", "OK"]
+
+
+def test_empty_inputs_do_not_crash():
+    c = prepare_customers(pd.DataFrame(columns=["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo"])).data
+    s = prepare_suppliers(pd.DataFrame(columns=["Luce/Gas", "Fornitore", "Fisso/Variabile", "Prezzo"])).data
+    r = run(c, s)
+    assert r.summary["n"] == 0
+    results_workbook(r, bt=backtest(r))
+    r = run(cust([("Luce", "A", "B", "Fisso", 0.1, None)]), s)
+    assert r.customers.iloc[0].ESITO == "ND"
+
+
+# ---------------------------------- CCV -------------------------------------
+
+def test_ccv_can_cancel_a_lower_price():
+    """Prezzo più basso ma CCV molto più alta: con la CCV nel confronto non conviene più"""
+    c = cust([("Luce", "A", "B", "Fisso", 0.150, 2000)], CCV=[5])
+    s = sup([("Luce", "Alfa", "Fisso", 0.140)], CCV=[30])
+    assert run(c, s).customers.iloc[0].ESITO == "ALERT"                          # sul solo prezzo: -0,01
+    r = run(c, s, include_ccv=True)                                              # costo: 300+60 vs 280+360
+    assert r.customers.iloc[0].ESITO == "OK"
+
+
+def test_ccv_included_computes_annual_cost_difference():
+    c = cust([("Luce", "A", "B", "Fisso", 0.150, 2000)], CCV=[12])
+    s = sup([("Luce", "Alfa", "Fisso", 0.130)], CCV=[10])
+    r = run(c, s, include_ccv=True)          # (300 + 144) - (260 + 120) = 64
+    row = r.customers.iloc[0]
+    assert row.ESITO == "ALERT" and row.RISPARMIO_ANNUO == pytest.approx(64) and row.RISPARMIO_PCT == pytest.approx(64 / 444 * 100)
+
+
+def test_ccv_unit_per_year():
+    c = cust([("Luce", "A", "B", "Fisso", 0.150, 2000)], CCV=[120])
+    s = sup([("Luce", "Alfa", "Fisso", 0.130)], CCV=[100])
+    assert run(c, s, include_ccv=True, ccv_per_month=False).customers.iloc[0].RISPARMIO_ANNUO == pytest.approx(60)
+
+
+def test_ccv_mode_without_consumption_is_not_comparable():
+    r = run(cust([("Luce", "A", "B", "Fisso", 0.15, None)]), sup([("Luce", "Alfa", "Fisso", 0.10)]), include_ccv=True)
+    assert r.customers.iloc[0].ESITO == "ND" and "Consumo non disponibile" in r.customers.iloc[0].NOTE
+
+
+# ------------------------- priorità e opportunità ----------------------------
+
+def test_priority_levels():
+    c = cust([("Luce", "A", "B", "Fisso", 0.120, None),     # -16,7%  -> alta (risparmio)
+              ("Luce", "C", "D", "Fisso", 0.107, None),     # -6,5%   -> media
+              ("Luce", "E", "F", "Fisso", 0.103, None),     # -2,9%   -> bassa
+              ("Luce", "G", "H", "Fisso", 0.103, None),     # -2,9% ma contratto in scadenza -> alta
+              ("Luce", "I", "L", "Fisso", 0.100, None)],    # già al minimo -> nessuna priorità
+             **{"Mese prima fornitura": [None, None, None, pd.Timestamp("2026-02-01"), None],
+                "Durata contratto in mesi": [None, None, None, 12, None]})
+    r = run(c, sup([("Luce", "Alfa", "Fisso", 0.100)]))
+    assert list(r.customers["PRIORITA"]) == ["ALTA", "MEDIA", "BASSA", "ALTA", ""]
+    assert "in scadenza" in r.customers.iloc[3].MOTIVO and "risparmio" in r.customers.iloc[0].MOTIVO.lower()
+    assert (r.summary["n_alta"], r.summary["n_media"], r.summary["n_bassa"]) == (2, 1, 1)
+
+
+def test_expired_contract_and_price_increase_are_reasons():
+    c = cust([("Luce", "A", "B", "Fisso", 0.103, None)],
+             **{"Mese prima fornitura": [pd.Timestamp("2024-10-01")], "Durata contratto in mesi": [24],
+                "Prezzo Precedente": [0.090]})
+    r = run(c, sup([("Luce", "Alfa", "Fisso", 0.100)]))
+    row = r.customers.iloc[0]
+    assert row.MESI_A_SCADENZA == -2 and row.PRIORITA == "ALTA"
+    assert "scaduto" in row.MOTIVO and "in aumento" in row.MOTIVO
+
+
+def test_priority_thresholds_are_parameters():
+    c = cust([("Luce", "A", "B", "Fisso", 0.107, None)])
+    s = sup([("Luce", "Alfa", "Fisso", 0.100)])      # -6,5%
+    assert run(c, s, priority_high_pct=5).customers.iloc[0].PRIORITA == "ALTA"
+    assert run(c, s, priority_high_pct=10).customers.iloc[0].PRIORITA == "MEDIA"
+
+
+def test_opportunities_sorted_by_priority_then_saving():
+    c = cust([("Luce", "A", "B", "Fisso", 0.103, None), ("Luce", "C", "D", "Fisso", 0.130, None),
+              ("Luce", "E", "F", "Fisso", 0.120, None), ("Luce", "G", "H", "Fisso", 0.100, None)])
+    r = run(c, sup([("Luce", "Alfa", "Fisso", 0.100)]))
+    o = opportunities_table(r)
+    assert list(o["Nome"]) == ["C", "E", "A"] and list(o["Priorità"]) == ["Alta", "Alta", "Bassa"]
+
+
+# -------------------------------- backtesting --------------------------------
+
+def test_backtest_outcomes_and_costs():
+    c = cust([("Luce", "Su", "X", "Fisso", 0.150, 1000), ("Luce", "Giu", "X", "Fisso", 0.120, 1000),
+              ("Luce", "Uguale", "X", "Fisso", 0.130, 1000), ("Luce", "Senza", "X", "Fisso", 0.130, 1000)],
+             **{"Prezzo Precedente": [0.130, 0.140, 0.130, None], "CCV": [10, 10, 10, 10],
+                "CCV Precedente": [10, 10, 10, 10], "Fornitore attuale": ["B", "B", "B", "B"],
+                "Fornitore Precedente": ["A", "A", "B", ""]})
+    b = backtest(run(c, sup([("Luce", "Alfa", "Fisso", 0.100)], CCV=[10])))
+    t = b.table.set_index("NOME")
+    assert list(t["ESITO_BT"]) == ["PEGGIORATO", "MIGLIORATO", "INVARIATO", "ND"]
+    assert t.loc["Su", "COSTO_PREC"] == pytest.approx(130 + 120) and t.loc["Su", "COSTO_ATTUALE"] == pytest.approx(150 + 120)
+    assert t.loc["Su", "VAR_COSTO"] == pytest.approx(20) and t.loc["Giu", "VAR_COSTO"] == pytest.approx(-20)
+    assert t.loc["Su", "VAR_PREZZO_PCT"] == pytest.approx(15.3846, rel=1e-3)
+    assert t.loc["Su", "COSTO_MIGLIORE"] == pytest.approx(100 + 120)          # con la migliore offerta di oggi
+    assert list(t["CAMBIO_FORNITORE"]) == [True, True, False, False]
+    s = b.summary
+    assert (s["n_peggiorati"], s["n_migliorati"], s["n_invariati"], s["n_nd"], s["n_cambi_fornitore"]) == (1, 1, 1, 1, 2)
+    assert s["impatto_annuo"] == pytest.approx(0)
+
+
+def test_backtest_without_consumption_falls_back_to_price():
+    c = cust([("Luce", "A", "B", "Fisso", 0.150, None)], **{"Prezzo Precedente": [0.130]})
+    t = backtest(run(c, sup([("Luce", "Alfa", "Fisso", 0.2)]))).table.iloc[0]
+    assert t.ESITO_BT == "PEGGIORATO" and np.isnan(t.VAR_COSTO) and t.VAR_PREZZO_PCT == pytest.approx(15.3846, rel=1e-3)
+
+
+def test_backtest_ccv_change_alone_counts():
+    c = cust([("Luce", "A", "B", "Fisso", 0.130, 1000)], CCV=[20], **{"Prezzo Precedente": [0.130], "CCV Precedente": [10]})
+    t = backtest(run(c, sup([("Luce", "Alfa", "Fisso", 0.2)]))).table.iloc[0]
+    assert t.ESITO_BT == "PEGGIORATO" and t.VAR_COSTO == pytest.approx(120)
+
+
+def test_backtest_changed_price_type():
+    c = cust([("Luce", "A", "B", "Fisso", 0.130, None)], **{"Fisso/Variabile Precedente": ["Variabile"],
+                                                            "Prezzo Precedente": [0.12]})
+    assert bool(backtest(run(c, sup([("Luce", "Alfa", "Fisso", 0.2)]))).table.iloc[0].CAMBIO_TIPOLOGIA)
+
+
+# ------------------------------- file ---------------------------------------
+
+def test_sample_data_covers_all_outcomes():
+    c = prepare_customers(sample_customers_raw()).data
+    s = prepare_suppliers(sample_suppliers_raw()).data
+    r = run(c, s, default_consumption=DEFAULT_CONSUMPTION)
+    assert r.summary["n"] == 15 and r.summary["n_alert"] == 11 and r.summary["n_ok"] == 2 and r.summary["n_nd"] == 2
+    assert (r.summary["n_alta"], r.summary["n_media"], r.summary["n_bassa"]) == (6, 3, 2)
+    b = backtest(r).summary
+    assert (b["n_peggiorati"], b["n_migliorati"], b["n_invariati"], b["n_nd"]) == (4, 6, 3, 2)
+
+
+def test_excel_roundtrip(tmp_path):
+    (tmp_path / "c.xlsx").write_bytes(sample_workbook("clienti"))
+    (tmp_path / "f.xlsx").write_bytes(sample_workbook("fornitori"))
+    c, s = load_customers(tmp_path / "c.xlsx"), load_suppliers(tmp_path / "f.xlsx")
+    assert len(c.data) == 15 and len(s.data) == 13 and c.sheet == "Clienti" and s.sheet == "Fornitori"
+    assert c.issues.empty and s.issues.empty
+    assert c.data["SCADENZA"].notna().sum() == 15 and run(c.data, s.data).summary["n_alert"] == 11
+
+
+def test_template_is_empty_and_instructions_sheet_ignored(tmp_path):
+    (tmp_path / "t.xlsx").write_bytes(template_workbook("clienti"))
+    res = load_customers(tmp_path / "t.xlsx")
+    assert res.data.empty and res.sheet == "Clienti"
+
+
+def test_csv_with_semicolons_and_comma_decimals(tmp_path):
+    p = tmp_path / "c.csv"
+    p.write_text("Luce/Gas;Nome;Cognome;Fisso/Variabile;Prezzo\nLuce;Mario;Rossi;Fisso;0,145\n", encoding="utf-8")
+    assert load_customers(p).data.iloc[0]["PREZZO"] == pytest.approx(0.145)
+
+
+def test_results_workbook_has_expected_sheets(tmp_path):
+    from openpyxl import load_workbook
+    c = prepare_customers(sample_customers_raw())
+    s = prepare_suppliers(sample_suppliers_raw())
+    r = run(c.data, s.data, default_consumption=DEFAULT_CONSUMPTION)
+    p = tmp_path / "r.xlsx"
+    p.write_bytes(results_workbook(r, pd.concat([c.issues, s.issues]), backtest(r)))
+    wb = load_workbook(p)
+    assert wb.sheetnames == ["Riepilogo", "Confronto", "Opportunità", "Backtesting", "Alternative", "Offerte fornitori"]
+    assert wb["Confronto"].max_row == 16 and wb["Confronto"]["A1"].value == "Riga"
+    assert wb["Opportunità"].max_row == 12 and wb["Backtesting"].max_row == 16
+    assert len(backtest_table(backtest(r))) == 15 and len(results_table(r)) == 15
+
+
+def test_fmt_it():
+    assert fmt_it(1234567.891, 2) == "1.234.567,89" and fmt_it(np.nan) == "-" and fmt_it(-0.001, 2) == "0,00"

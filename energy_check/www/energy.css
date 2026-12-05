@@ -1,0 +1,104 @@
+/* ==========================================================================
+   Confronto Forniture Energia — elementi specifici di questa app
+   (il resto dello stile è in custom_styles.css e app_overrides.css)
+   ========================================================================== */
+
+/* Icona al posto del logo nella barra del titolo */
+.energy-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: rgba(255,255,255,.14);
+  border: 1px solid rgba(255,255,255,.35);
+  color: #fff;
+  font-size: 1.35rem;
+}
+
+/* Banner dell'alert */
+.alert-banner {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 18px 22px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--gray-200);
+  border-left-width: 8px;
+  box-shadow: var(--shadow-sm);
+  background: #fff;
+}
+.alert-banner-icon {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.5rem;
+}
+.alert-banner-title { font-size: 1.15rem; font-weight: 700; line-height: 1.25; }
+.alert-banner-text  { margin-top: 3px; font-size: 0.92rem; }
+
+.alert-banner-warn { background: var(--yellow-50); border-color: var(--yellow-500); }
+.alert-banner-warn .alert-banner-icon  { background: var(--yellow-100); color: var(--yellow-700); }
+.alert-banner-warn .alert-banner-title { color: var(--yellow-700); }
+
+.alert-banner-ok { background: var(--green-50); border-color: var(--green-500); }
+.alert-banner-ok .alert-banner-icon  { background: var(--green-100); color: var(--green-700); }
+.alert-banner-ok .alert-banner-title { color: var(--green-700); }
+
+.alert-banner-nd { background: var(--gray-50); border-color: var(--gray-400); }
+.alert-banner-nd .alert-banner-icon  { background: var(--gray-200); color: var(--gray-700); }
+.alert-banner-nd .alert-banner-title { color: var(--gray-700); }
+
+.energy-note {
+  font-size: 0.8rem;
+  color: var(--gray-500);
+  margin: 0 2px 14px 2px;
+}
+
+/* Barra di stato dei file nella barra laterale */
+.file-status { font-size: 0.8rem; margin: -4px 0 10px 0; color: var(--gray-700); }
+.file-status .rcc-badge { margin-right: 6px; }
+
+/* Sezioni della barra laterale un po' più compatte */
+.sidebar .btn { margin-bottom: 6px; }
+
+/* ==========================================================================
+   Indicatore nella barra in alto e popup "clienti che possono migliorare"
+   ========================================================================== */
+.opp-pill, .opp-pill:hover, .opp-pill:focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  margin-right: 10px;
+  border-radius: 999px;
+  background: var(--yellow-500);
+  color: #1A1F2C !important;
+  font-weight: 700;
+  font-size: 0.85rem;
+  text-decoration: none !important;
+  box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  cursor: pointer;
+}
+a.opp-pill:hover { filter: brightness(1.08); }
+.opp-pill-ok, .opp-pill-ok:hover { background: var(--green-500); color: #fff !important; cursor: default; }
+
+.opp-modal-intro { margin-bottom: 12px; font-size: 0.95rem; }
+.opp-modal-scroll { max-height: 52vh; overflow-y: auto; border: 1px solid var(--gray-200); border-radius: var(--radius-md); }
+.opp-modal-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.opp-modal-table th {
+  position: sticky; top: 0; background: var(--gray-50); text-align: left; padding: 8px 10px;
+  font-size: 0.74rem; text-transform: uppercase; letter-spacing: .04em; color: var(--gray-700);
+  border-bottom: 1px solid var(--gray-200);
+}
+.opp-modal-table td { padding: 8px 10px; border-bottom: 1px solid var(--gray-100); vertical-align: top; }
+.opp-modal-table tr:last-child td { border-bottom: 0; }
+.opp-sub { font-size: 0.76rem; color: var(--gray-500); }
+.opp-pct { font-weight: 700; color: var(--green-700); white-space: nowrap; }
+.opp-more { margin-top: 10px; font-size: 0.85rem; color: var(--gray-700); }
