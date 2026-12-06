@@ -27,6 +27,7 @@ COLUMN_LABELS = {
     "CCV": "CCV", "DURATA": "Durata contratto in mesi", "MESE_INIZIO": "Mese prima fornitura",
     "EROGAZIONE": "Erogazione bolletta", "INFO": "Info", "TIPO_PREZZO_PREC": "Fisso/Variabile Precedente",
     "PREZZO_PREC": "Prezzo Precedente", "CCV_PREC": "CCV Precedente", "FORNITORE_PREC": "Fornitore Precedente",
+    "CLIENTE_FLAG": "Cliente", "STATUS_COMPENSI": "Status compensi",
 }
 
 _TIPO = {"tipo", "tipo_fornitura", "fornitura", "commodity", "servizio", "luce_gas", "luce_o_gas",
@@ -63,6 +64,8 @@ CUSTOMER_ALIASES = {
     "PREZZO_PREC": {"prezzo_precedente", "prezzo_prec"},
     "CCV_PREC": {"ccv_precedente", "ccv_prec"},
     "FORNITORE_PREC": {"fornitore_precedente", "fornitore_prec", "gestore_precedente"},
+    "CLIENTE_FLAG": {"cliente", "e_cliente", "gia_cliente", "cliente_si_no", "contratto_sottoscritto", "sottoscritto"},
+    "STATUS_COMPENSI": {"status_compensi", "stato_compensi", "status_compenso", "stato_compenso", "compensi"},
 }
 CUSTOMER_REQUIRED = ["TIPO", "NOME", "COGNOME", "TIPO_PREZZO", "PREZZO"]
 
@@ -93,6 +96,7 @@ class LoadResult:
     columns: dict               # colonna canonica -> intestazione trovata nel file
     sheet: str | None
     filename: str
+    path: str | None = None     # file originale caricato (serve per scrivere lo status dei compensi)
 
 
 # ------------------------------------------------------------------------------
@@ -162,6 +166,32 @@ def parse_number(value) -> float:
         return float(s)
     except ValueError:
         return np.nan
+
+
+def parse_yes_no(value, default: bool = True) -> bool | None:
+    """Sì/No (anche 'si', 's', 'yes', 'x'...) -> True/False; vuoto -> default; altro -> None"""
+    if is_blank(value):
+        return default
+    k = _key(value)
+    if not k:
+        return default
+    if k in {"si", "s", "yes", "y", "true", "vero", "1", "x", "ok"}:
+        return True
+    if k in {"no", "n", "false", "falso", "0"}:
+        return False
+    return None
+
+
+def parse_status(value) -> str | None:
+    """Status compensi: 'Ricevuto' -> RICEVUTO; 'Da ricevere' o vuoto -> DA_RICEVERE; altro -> None"""
+    if is_blank(value):
+        return "DA_RICEVERE"
+    k = _key(value)
+    if not k or k in {"da ricevere", "da incassare", "da pagare", "in attesa", "da ricevuto", "non ricevuto"}:
+        return "DA_RICEVERE"
+    if k in {"ricevuto", "ricevuti", "incassato", "pagato", "ricevuta"}:
+        return "RICEVUTO"
+    return None
 
 
 def parse_month(value):
@@ -262,7 +292,7 @@ def map_columns(raw: pd.DataFrame, aliases: dict, required: list[str], label: st
 
 CUSTOMER_OUT_COLUMNS = ["RIGA", "TIPO", "NOME", "COGNOME", "TIPO_PREZZO", "PREZZO", "CCV", "FORNITORE", "CONSUMO",
                         "DURATA", "MESE_INIZIO", "SCADENZA", "EROGAZIONE", "INFO", "TIPO_PREZZO_PREC", "PREZZO_PREC",
-                        "CCV_PREC", "FORNITORE_PREC"]
+                        "CCV_PREC", "FORNITORE_PREC", "CLIENTE_ATTIVO", "STATUS_COMPENSI"]
 SUPPLIER_OUT_COLUMNS = ["RIGA", "TIPO", "FORNITORE", "OFFERTA", "TIPO_PREZZO", "PREZZO", "CCV", "DURATA",
                         "EROGAZIONE", "INFO"]
 
@@ -294,6 +324,13 @@ def prepare_customers(raw: pd.DataFrame, filename: str = "Clienti", sheet: str |
                 problems.append(f"prezzo non leggibile ('{_text(get('PREZZO'))}')")
             elif prezzo <= 0:
                 problems.append("prezzo zero o negativo")
+        # senza la colonna "Cliente" (o con la cella vuota) la riga è un cliente, come prima
+        is_client = parse_yes_no(get("CLIENTE_FLAG"), default=True)
+        if is_client is None:
+            problems.append(f"Cliente non riconosciuto ('{_text(get('CLIENTE_FLAG'))}'): usa Sì o No")
+        status = parse_status(get("STATUS_COMPENSI"))
+        if status is None:
+            problems.append(f"Status compensi non riconosciuto ('{_text(get('STATUS_COMPENSI'))}'): usa Da ricevere o Ricevuto")
         if problems:
             issues.append({"File": "Clienti", "Riga": riga, "Problema": "; ".join(problems)})
             continue
@@ -311,12 +348,14 @@ def prepare_customers(raw: pd.DataFrame, filename: str = "Clienti", sheet: str |
             "TIPO_PREZZO_PREC": parse_price_type(get("TIPO_PREZZO_PREC")) or "",
             "PREZZO_PREC": _positive(get("PREZZO_PREC")), "CCV_PREC": _non_negative(get("CCV_PREC")),
             "FORNITORE_PREC": _text(get("FORNITORE_PREC")),
+            "CLIENTE_ATTIVO": bool(is_client), "STATUS_COMPENSI": status,
         })
     data = pd.DataFrame(rows, columns=CUSTOMER_OUT_COLUMNS)
     for col in ("PREZZO", "CCV", "CONSUMO", "DURATA", "PREZZO_PREC", "CCV_PREC"):
         data[col] = data[col].astype(float)
     for col in ("MESE_INIZIO", "SCADENZA"):
         data[col] = pd.to_datetime(data[col])
+    data["CLIENTE_ATTIVO"] = data["CLIENTE_ATTIVO"].astype(bool)
     data["CLIENTE"] = (data["NOME"] + " " + data["COGNOME"]).str.strip()
     return LoadResult(data, pd.DataFrame(issues, columns=ISSUE_COLUMNS), len(raw), cols, sheet, filename)
 
@@ -371,7 +410,9 @@ def prepare_suppliers(raw: pd.DataFrame, filename: str = "Fornitori", sheet: str
 
 def load_customers(path, filename: str | None = None) -> LoadResult:
     raw, sheet = read_raw(path, preferred=("clienti",))
-    return prepare_customers(raw, filename or Path(path).name, sheet)
+    res = prepare_customers(raw, filename or Path(path).name, sheet)
+    res.path = str(path)
+    return res
 
 
 def load_suppliers(path, filename: str | None = None) -> LoadResult:

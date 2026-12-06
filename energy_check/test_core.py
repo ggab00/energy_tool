@@ -4,11 +4,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from core import (DEFAULT_CONSUMPTION, backtest, backtest_table, compare, fmt_it, load_customers, load_suppliers,
-                  opportunities_table, parse_commodity, parse_number, parse_price_type, prepare_customers,
-                  prepare_suppliers, results_table, results_workbook, sample_customers_raw, sample_suppliers_raw,
-                  sample_workbook, template_workbook)
-from core.loader import parse_month
+from core import (DEFAULT_CONSUMPTION, backtest, backtest_table, by_month, compare, compensi_table, compute_compensi,
+                  fmt_it, load_customers, load_suppliers, opportunities_table, parse_commodity, parse_number,
+                  parse_price_type, prepare_customers, prepare_suppliers, prospects_table, results_table,
+                  results_workbook, sample_customers_raw, sample_suppliers_raw, sample_workbook, template_workbook,
+                  updated_customers_workbook)
+from core.loader import parse_month, parse_status, parse_yes_no
 
 TODAY = "2026-12-04"
 
@@ -71,7 +72,7 @@ def test_user_template_columns_are_all_recognized():
     c = prepare_customers(sample_customers_raw())
     assert set(c.columns) == {"TIPO", "NOME", "COGNOME", "TIPO_PREZZO", "PREZZO", "CCV", "FORNITORE", "DURATA",
                               "MESE_INIZIO", "EROGAZIONE", "INFO", "TIPO_PREZZO_PREC", "PREZZO_PREC", "CCV_PREC",
-                              "FORNITORE_PREC"}
+                              "FORNITORE_PREC", "CLIENTE_FLAG", "STATUS_COMPENSI"}
     s = prepare_suppliers(sample_suppliers_raw())
     assert set(s.columns) == {"TIPO", "FORNITORE", "OFFERTA", "TIPO_PREZZO", "PREZZO", "CCV", "DURATA", "EROGAZIONE", "INFO"}
 
@@ -315,9 +316,9 @@ def test_excel_roundtrip(tmp_path):
     (tmp_path / "c.xlsx").write_bytes(sample_workbook("clienti"))
     (tmp_path / "f.xlsx").write_bytes(sample_workbook("fornitori"))
     c, s = load_customers(tmp_path / "c.xlsx"), load_suppliers(tmp_path / "f.xlsx")
-    assert len(c.data) == 15 and len(s.data) == 13 and c.sheet == "Clienti" and s.sheet == "Fornitori"
+    assert len(c.data) == 19 and len(s.data) == 13 and c.sheet == "Clienti" and s.sheet == "Fornitori"
     assert c.issues.empty and s.issues.empty
-    assert c.data["SCADENZA"].notna().sum() == 15 and run(c.data, s.data).summary["n_alert"] == 11
+    assert c.data["SCADENZA"].notna().sum() == 19 and run(c.data, s.data).summary["n_alert"] == 11
 
 
 def test_template_is_empty_and_instructions_sheet_ignored(tmp_path):
@@ -338,9 +339,11 @@ def test_results_workbook_has_expected_sheets(tmp_path):
     s = prepare_suppliers(sample_suppliers_raw())
     r = run(c.data, s.data, default_consumption=DEFAULT_CONSUMPTION)
     p = tmp_path / "r.xlsx"
-    p.write_bytes(results_workbook(r, pd.concat([c.issues, s.issues]), backtest(r)))
+    p.write_bytes(results_workbook(r, pd.concat([c.issues, s.issues]), backtest(r), compute_compensi(c.data)))
     wb = load_workbook(p)
-    assert wb.sheetnames == ["Riepilogo", "Confronto", "Opportunità", "Backtesting", "Alternative", "Offerte fornitori"]
+    assert wb.sheetnames == ["Riepilogo", "Confronto", "Opportunità", "Backtesting", "Prospect", "Compensi",
+                             "Alternative", "Offerte fornitori"]
+    assert wb["Prospect"].max_row == 5 and wb["Compensi"].max_row == 16
     assert wb["Confronto"].max_row == 16 and wb["Confronto"]["A1"].value == "Riga"
     assert wb["Opportunità"].max_row == 12 and wb["Backtesting"].max_row == 16
     assert len(backtest_table(backtest(r))) == 15 and len(results_table(r)) == 15
@@ -348,3 +351,149 @@ def test_results_workbook_has_expected_sheets(tmp_path):
 
 def test_fmt_it():
     assert fmt_it(1234567.891, 2) == "1.234.567,89" and fmt_it(np.nan) == "-" and fmt_it(-0.001, 2) == "0,00"
+
+
+# ------------------------- cliente sì/no e prospect --------------------------
+
+def test_yes_no_and_status_parsing():
+    assert [parse_yes_no(x) for x in ["Sì", "si", "NO", "", None, "boh"]] == [True, True, False, True, True, None]
+    assert [parse_status(x) for x in ["Ricevuto", "Da ricevere", "", None, "boh"]] == \
+        ["RICEVUTO", "DA_RICEVERE", "DA_RICEVERE", "DA_RICEVERE", None]
+
+
+def test_missing_cliente_column_means_everyone_is_a_customer():
+    r = run(cust([("Luce", "A", "B", "Fisso", 0.15, None)]), sup([("Luce", "Alfa", "Fisso", 0.10)]))
+    assert r.summary["n"] == 1 and r.prospects.empty
+
+
+def test_unrecognized_cliente_or_status_discards_the_row_with_a_reason():
+    raw = pd.DataFrame([["Luce", "A", "B", "Fisso", 0.1, "forse", None], ["Luce", "C", "D", "Fisso", 0.1, "Sì", "boh"]],
+                       columns=["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo", "Cliente", "Status compensi"])
+    res = prepare_customers(raw)
+    assert res.data.empty and len(res.issues) == 2
+    assert "Cliente non riconosciuto" in res.issues.iloc[0]["Problema"] and "Status compensi" in res.issues.iloc[1]["Problema"]
+
+
+def prospect_case():
+    c = cust([("Luce", "Cli", "Ente", "Fisso", 0.150, None),            # cliente vero
+              ("Luce", "Pro", "Scade", "Fisso", 0.100, None),           # già al minimo, contratto in scadenza
+              ("Gas", "Pro", "Risp", "Variabile", 0.520, None),         # risparmio 11,5%
+              ("Luce", "Pro", "Basso", "Variabile", 0.121, None),       # risparmio 1,7%
+              ("Luce", "Pro", "Nd", "Fisso", None, None)],
+             Cliente=["Sì", "No", "No", "No", "No"],
+             **{"Mese prima fornitura": [None, pd.Timestamp("2025-01-01"), None, None, None],
+                "Durata contratto in mesi": [None, 24, None, None, None]})
+    s = sup([("Luce", "Alfa", "Fisso", 0.100), ("Gas", "Beta", "Variabile", 0.460), ("Luce", "Gamma", "Variabile", 0.119)])
+    return run(c, s)
+
+
+def test_prospects_are_excluded_from_every_customer_section():
+    r = prospect_case()
+    assert list(r.customers["CLIENTE"]) == ["Cli Ente"] and r.summary["n"] == 1
+    assert len(r.prospects) == 4 and set(r.alternatives["RIGA_CLIENTE"]) == {2}      # solo alternative del cliente
+    assert backtest(r).table["CLIENTE"].tolist() == ["Cli Ente"]
+    assert (r.offers["N_CLIENTI_CONFRONTABILI"] <= 1).all()                          # le offerte contano solo i clienti
+    assert compute_compensi(prepare_customers(sample_customers_raw()).data).summary["n"] == 15
+
+
+def test_prospect_alerts_by_expiry_and_saving():
+    r = prospect_case()
+    p = r.prospects.set_index("COGNOME")
+    assert p.loc["Scade", "AVVISO"] == "CONTATTARE" and "in scadenza" in p.loc["Scade", "MOTIVO"]
+    assert p.loc["Risp", "AVVISO"] == "CONTATTARE" and "-11,5%" in p.loc["Risp", "MOTIVO"]
+    assert p.loc["Basso", "AVVISO"] == "MONITORARE" and "sotto la soglia" in p.loc["Basso", "MOTIVO"]
+    assert p.loc["Nd", "AVVISO"] == "ND"
+    assert r.prospect_summary == {"n": 4, "n_contattare": 2, "n_scadenza": 1, "n_risparmio": 1, "n_monitorare": 1, "n_nd": 1}
+
+
+def test_prospect_thresholds_are_parameters():
+    c = cust([("Gas", "Pro", "Risp", "Variabile", 0.520, None)], Cliente=["No"])
+    s = sup([("Gas", "Beta", "Variabile", 0.460)])
+    assert run(c, s, prospect_min_saving_pct=10).prospects.iloc[0].AVVISO == "CONTATTARE"
+    assert run(c, s, prospect_min_saving_pct=15).prospects.iloc[0].AVVISO == "MONITORARE"
+    c2 = cust([("Gas", "Pro", "Scad", "Fisso", 0.400, None)], Cliente=["No"],
+              **{"Mese prima fornitura": [pd.Timestamp("2026-03-01")], "Durata contratto in mesi": [12]})   # scade 03/2027
+    s2 = sup([("Gas", "Beta", "Fisso", 0.450)])                       # nessun risparmio: conta solo la scadenza
+    # oggi 04/12/2026, il contratto scade a 03/2027: mancano 3 mesi ("entro 3 mesi" include il limite)
+    assert run(c2, s2, prospect_expiry_months=3).prospects.iloc[0].AVVISO == "CONTATTARE"
+    assert run(c2, s2, prospect_expiry_months=2).prospects.iloc[0].AVVISO == "MONITORARE"
+
+
+def test_expired_prospect_contract_is_flagged():
+    c = cust([("Gas", "Pro", "Scad", "Fisso", 0.400, None)], Cliente=["No"],
+             **{"Mese prima fornitura": [pd.Timestamp("2024-10-01")], "Durata contratto in mesi": [24]})
+    row = run(c, sup([("Gas", "Beta", "Fisso", 0.45)])).prospects.iloc[0]
+    assert row.MESI_A_SCADENZA == -2 and row.AVVISO == "CONTATTARE" and "scaduto" in row.MOTIVO
+
+
+# ----------------------------------- compensi ---------------------------------
+
+def compensi_case():
+    return prepare_customers(pd.DataFrame(
+        [["Luce", "A", "B", "Fisso", 0.1, "Sì", "Ricevuto"], ["Gas", "A", "B", "Fisso", 0.4, "Sì", "Da ricevere"],
+         ["Gas", "C", "D", "Fisso", 0.4, "No", "Ricevuto"], ["Luce", "E", "F", "Fisso", 0.4, "Sì", None]],
+        columns=["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo", "Cliente", "Status compensi"])).data
+
+
+def test_compensi_41_euro_gross_20_percent_tax():
+    s = compute_compensi(compensi_case()).summary
+    assert (s["n"], s["n_ricevuti"], s["n_da_ricevere"]) == (3, 1, 2)          # il prospect non conta
+    assert s["netto_contratto"] == pytest.approx(32.80) and s["tasse_contratto"] == pytest.approx(8.20)
+    assert (s["lordo_ricevuto"], s["netto_ricevuto"]) == (pytest.approx(41), pytest.approx(32.8))
+    assert (s["lordo_da_ricevere"], s["netto_da_ricevere"]) == (pytest.approx(82), pytest.approx(65.6))
+    assert (s["lordo_totale"], s["netto_totale"]) == (pytest.approx(123), pytest.approx(98.4))
+    assert s["lordo_ricevuto"] + s["lordo_da_ricevere"] == pytest.approx(s["lordo_totale"])
+    assert s["netto_ricevuto"] + s["netto_da_ricevere"] == pytest.approx(s["netto_totale"])
+
+
+def test_compensi_parameters_and_overrides():
+    c = compensi_case()
+    s = compute_compensi(c, gross=50, tax_rate=0.30).summary
+    assert s["netto_contratto"] == pytest.approx(35) and s["lordo_totale"] == pytest.approx(150)
+    s2 = compute_compensi(c, overrides={3: "RICEVUTO"}).summary                # riga 3 = secondo contratto
+    assert (s2["n_ricevuti"], s2["n_da_ricevere"]) == (2, 1) and s2["lordo_ricevuto"] == pytest.approx(82)
+    assert compute_compensi(c, tax_rate=0).summary["netto_totale"] == pytest.approx(123)
+
+
+def test_compensi_empty_and_by_month():
+    empty = compute_compensi(compensi_case().iloc[0:0])
+    assert empty.summary["n"] == 0 and empty.summary["lordo_totale"] == 0
+    comp = compute_compensi(prepare_customers(sample_customers_raw()).data)
+    m = by_month(comp)
+    assert m["N"].sum() == 15 and set(m["STATUS"]) == {"RICEVUTO", "DA_RICEVERE"}
+    t = compensi_table(comp)
+    assert list(t["Status compensi"].unique()) == ["Ricevuto", "Da ricevere"] and t["Compenso netto (€)"].iloc[0] == pytest.approx(32.8)
+
+
+def test_updated_customers_workbook_adds_and_updates_status_column(tmp_path):
+    from openpyxl import Workbook, load_workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Clienti"
+    ws.append(["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo"])
+    ws.append(["Luce", "Mario", "Rossi", "Fisso", 0.14])
+    ws.append(["Gas", "Anna", "Verdi", "Fisso", 0.5])
+    p = tmp_path / "c.xlsx"
+    wb.save(p)
+    res = load_customers(p)
+    out = tmp_path / "out.xlsx"
+    out.write_bytes(updated_customers_workbook(res, {3: "RICEVUTO"}))
+    w = load_workbook(out)["Clienti"]
+    assert [c.value for c in w[1]][-1] == "Status compensi"                        # colonna aggiunta
+    assert [w.cell(row=r, column=6).value for r in (2, 3)] == ["Da ricevere", "Ricevuto"]
+    assert w["B2"].value == "Mario"                                                  # i dati originali restano
+    # richiamandolo sul file già aggiornato non crea una seconda colonna
+    res2 = load_customers(out)
+    again = tmp_path / "again.xlsx"
+    again.write_bytes(updated_customers_workbook(res2, {2: "RICEVUTO"}))
+    w2 = load_workbook(again)["Clienti"]
+    assert w2.max_column == 6 and [w2.cell(row=r, column=6).value for r in (2, 3)] == ["Ricevuto", "Ricevuto"]
+
+
+def test_updated_customers_workbook_without_a_file_builds_one(tmp_path):
+    res = prepare_customers(sample_customers_raw())          # dati di esempio: nessun file originale
+    out = tmp_path / "x.xlsx"
+    out.write_bytes(updated_customers_workbook(res, {2: "RICEVUTO"}))
+    back = load_customers(out)
+    assert len(back.data) == 19 and int(back.data["CLIENTE_ATTIVO"].sum()) == 15
+    assert back.data.set_index("RIGA").loc[3, "STATUS_COMPENSI"] == "RICEVUTO"       # modifica conservata

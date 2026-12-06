@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import io
+from copy import copy
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from .backtest import BT_LABELS, Backtest
-from .comparison import ESITO_LABELS, PRIORITA_LABELS, PRIORITA_RANK, Comparison
+from .comparison import (AVVISO_LABELS, AVVISO_RANK, ESITO_LABELS, PRIORITA_LABELS, PRIORITA_RANK,
+                         Comparison)
+from .compensi import STATUS_LABELS, Compensi
 
 FONT = "Arial"
 BLUE = "00338D"
@@ -36,7 +40,10 @@ CELL_FILLS = {
     PRIORITA_LABELS["ALTA"]: FILL_RED, PRIORITA_LABELS["MEDIA"]: FILL_AMBER, PRIORITA_LABELS["BASSA"]: FILL_GRAY,
     BT_LABELS["PEGGIORATO"]: FILL_RED, BT_LABELS["MIGLIORATO"]: FILL_GREEN, BT_LABELS["INVARIATO"]: FILL_GRAY,
     BT_LABELS["ND"]: FILL_GRAY,
+    AVVISO_LABELS["CONTATTARE"]: FILL_AMBER, AVVISO_LABELS["MONITORARE"]: FILL_GREEN, AVVISO_LABELS["ND"]: FILL_GRAY,
+    STATUS_LABELS["RICEVUTO"]: FILL_GREEN, STATUS_LABELS["DA_RICEVERE"]: FILL_AMBER,
 }
+COLORED_COLUMNS = ("Esito", "Priorità", "Avviso", "Status compensi")
 
 DISCLAIMER = ("Il confronto riguarda il prezzo unitario della materia prima (€/kWh per la luce, €/Smc per il gas); "
               "con l'opzione CCV attiva si confronta il costo annuo stimato (prezzo x consumo + CCV). "
@@ -46,7 +53,8 @@ DISCLAIMER = ("Il confronto riguarda il prezzo unitario della materia prima (€
 
 CUSTOMER_FILE_COLUMNS = ["Luce/Gas", "Nome", "Cognome", "Fisso/Variabile", "Prezzo", "CCV", "Fornitore attuale",
                          "Durata contratto in mesi", "Mese prima fornitura", "Erogazione bolletta", "Info",
-                         "Fisso/Variabile Precedente", "Prezzo Precedente", "CCV Precedente", "Fornitore Precedente"]
+                         "Fisso/Variabile Precedente", "Prezzo Precedente", "CCV Precedente", "Fornitore Precedente",
+                         "Cliente", "Status compensi"]
 SUPPLIER_FILE_COLUMNS = ["Luce/Gas", "Fornitore", "Offerta", "Fisso/Variabile", "Prezzo", "CCV",
                          "Durata contratto in mesi", "Erogazione bolletta", "Info"]
 
@@ -75,7 +83,19 @@ def sample_customers_raw() -> pd.DataFrame:
         ("Luce", "Francesca", "Ricci", "Variabile", 0.1210, 9, "Fornitore Alfa", 12, T("2026-07-01"), "Mensile", "Casa Mare", "Variabile", 0.1390, 10, "Fornitore Gamma"),
         ("Luce", "Giulia", "Bianchi", "Variabile", 0.1480, 10, "Fornitore Omega", 12, T("2026-04-01"), "Mensile", "Casa Torino", "Variabile", 0.1320, 10, "Fornitore Gamma"),
     ]
-    return pd.DataFrame(rows, columns=CUSTOMER_FILE_COLUMNS)
+    prospects = [
+        # contratti NON sottoscritti, di cui si ha l'ultima bolletta
+        ("Luce", "Roberto", "Colombo", "Fisso", 0.1090, 12, "Fornitore Gamma", 24, T("2025-01-01"), "Mensile", "Studio", "Fisso", 0.1290, 10, "Fornitore Delta"),
+        ("Gas", "Laura", "Mancini", "Fisso", 0.4550, 7, "Fornitore Delta", 24, T("2026-03-01"), "Bimensile", "Casa Genova", "Fisso", 0.5200, 9, "Fornitore Alfa"),
+        ("Luce", "Giorgio", "Fontana", "Variabile", 0.1210, 9, "Fornitore Alfa", 12, T("2026-09-01"), "Mensile", "Casa Bologna", "Variabile", 0.1300, 10, "Fornitore Omega"),
+        ("Gas", "Silvia", "Barbieri", "Variabile", 0.5200, 10, "Fornitore Omega", 12, T("2026-10-01"), "Mensile", "Casa Firenze", "Variabile", 0.4600, 10, "Fornitore Gamma"),
+    ]
+    df = pd.DataFrame(rows + prospects, columns=CUSTOMER_FILE_COLUMNS[:15])
+    status = ["Ricevuto", "Ricevuto", "Da ricevere", "Da ricevere", "Ricevuto", "Da ricevere", "Da ricevere", "Ricevuto",
+              "Ricevuto", "Da ricevere", "Da ricevere", "Ricevuto", "Ricevuto", "Da ricevere", "Da ricevere"]
+    df["Cliente"] = ["Sì"] * len(rows) + ["No"] * len(prospects)
+    df["Status compensi"] = status + [None] * len(prospects)
+    return df
 
 
 def sample_suppliers_raw() -> pd.DataFrame:
@@ -161,7 +181,7 @@ def _write_df(ws, df: pd.DataFrame, widths: dict | None = None):
             cell.font, cell.border = BODY_FONT, BORDER
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 cell.number_format = _fmt_for(col)
-            if col in ("Esito", "Priorità") and value in CELL_FILLS:
+            if col in COLORED_COLUMNS and value in CELL_FILLS:
                 cell.fill = CELL_FILLS[value]
     for j, col in enumerate(df.columns, start=1):
         ws.column_dimensions[get_column_letter(j)].width = widths.get(col, max(12, min(30, len(str(col)) + 4)))
@@ -189,7 +209,7 @@ def _data_workbook(kind: str, data: pd.DataFrame | None) -> Workbook:
     ws = wb.active
     if kind == "clienti":
         ws.title, cols = "Clienti", CUSTOMER_FILE_COLUMNS
-        widths = [11, 16, 16, 16, 12, 10, 20, 16, 14, 14, 18, 18, 14, 14, 20]
+        widths = [11, 16, 16, 16, 12, 10, 20, 16, 14, 14, 18, 18, 14, 14, 20, 11, 16]
         info = {
             "Luce/Gas": "obbligatoria", "Nome": "obbligatoria", "Cognome": "obbligatoria",
             "Fisso/Variabile": "obbligatoria", "Prezzo": "euro per kWh (luce) o per Smc (gas); se vuoto il cliente risulta non confrontabile",
@@ -199,9 +219,11 @@ def _data_workbook(kind: str, data: pd.DataFrame | None) -> Workbook:
             "Info": "facoltativa: es. immobile o punto di fornitura",
             "Fisso/Variabile Precedente": "facoltativa: usata dal backtesting", "Prezzo Precedente": "facoltativa: usata dal backtesting",
             "CCV Precedente": "facoltativa: usata dal backtesting", "Fornitore Precedente": "facoltativa: usata dal backtesting",
+            "Cliente": "Sì se il contratto è già sottoscritto; No se non lo è e hai solo la bolletta (compare solo in Prospect). Vuoto = Sì",
+            "Status compensi": "Da ricevere oppure Ricevuto: serve per la sezione Compensi. Vuoto = Da ricevere",
         }
         example = ["Luce", "Mario", "Rossi", "Fisso", 0.145, 12, "Fornitore Omega", 24, pd.Timestamp("2025-02-01"),
-                   "Bimensile", "Casa Milano", "Fisso", 0.128, 10, "Fornitore Beta"]
+                   "Bimensile", "Casa Milano", "Fisso", 0.128, 10, "Fornitore Beta", "Sì", "Da ricevere"]
     else:
         ws.title, cols = "Fornitori", SUPPLIER_FILE_COLUMNS
         widths = [11, 22, 22, 16, 12, 10, 16, 16, 24]
@@ -242,6 +264,12 @@ def _data_workbook(kind: str, data: pd.DataFrame | None) -> Workbook:
     ws.add_data_validation(dv_tipo)
     ws.add_data_validation(dv_fv)
     dv_tipo.add("A2:A1000")
+    for name, formula in (("Cliente", '"Sì,No"'), ("Status compensi", '"Da ricevere,Ricevuto"')):
+        if name in cols:
+            letter = get_column_letter(cols.index(name) + 1)
+            dv = DataValidation(type="list", formula1=formula, allow_blank=True)
+            ws.add_data_validation(dv)
+            dv.add(f"{letter}2:{letter}1000")
     for name in ("Fisso/Variabile", "Fisso/Variabile Precedente"):
         if name in cols:
             letter = get_column_letter(cols.index(name) + 1)
@@ -277,7 +305,7 @@ def _data_workbook(kind: str, data: pd.DataFrame | None) -> Workbook:
     _put(wi, f"A{r + 2}", f"Le celle gialle sono solo un esempio: scrivi i tuoi dati nel foglio '{ws.title}'.", NOTE_FONT)
     wi.column_dimensions["A"].width = 26
     wi.column_dimensions["B"].width = 22
-    for col in "CDEFGHIJKLMNO":
+    for col in "CDEFGHIJKLMNOPQ":
         wi.column_dimensions[col].width = 16
     return wb
 
@@ -376,12 +404,99 @@ def backtest_table(bt: Backtest) -> pd.DataFrame:
     })
 
 
+def prospects_table(cmp: Comparison) -> pd.DataFrame:
+    """Prospect (Cliente = No): prima quelli da contattare, poi per scadenza più vicina"""
+    p = cmp.prospects.copy()
+    if p.empty:
+        return pd.DataFrame(columns=["Riga", "Avviso"])
+    p["_rank"] = p["AVVISO"].map(AVVISO_RANK)
+    p = p.sort_values(["_rank", "MESI_A_SCADENZA", "RISPARMIO_PCT"], ascending=[True, True, False], na_position="last")
+    return pd.DataFrame({
+        "Riga": p["RIGA"], "Avviso": p["AVVISO"].map(AVVISO_LABELS), "Nome": p["NOME"], "Cognome": p["COGNOME"],
+        "Info": p["INFO"], "Motivo": p["MOTIVO"], "Tipo": _title(p["TIPO"]), "Tipologia prezzo": _title(p["TIPO_PREZZO"]),
+        "Fornitore attuale": p["FORNITORE_ATTUALE"], "Prezzo attuale": p["PREZZO_ATTUALE"], "Unità": p["UNITA"],
+        "Esito": p["ESITO"].map(ESITO_LABELS), "Miglior fornitore": p["MIGLIOR_FORNITORE"],
+        "Offerta": p["MIGLIORE_OFFERTA"], "Prezzo migliore offerta": p["PREZZO_MIGLIORE"],
+        "Risparmio %": p["RISPARMIO_PCT"], "Scadenza contratto": _month(p["SCADENZA"]),
+        "Mesi alla scadenza": p["MESI_A_SCADENZA"],
+    }).reset_index(drop=True)
+
+
+def compensi_table(comp: Compensi) -> pd.DataFrame:
+    t = comp.table
+    return pd.DataFrame({
+        "Riga": t["RIGA"], "Nome": t["NOME"], "Cognome": t["COGNOME"], "Info": t["INFO"], "Tipo": _title(t["TIPO"]),
+        "Tipologia prezzo": _title(t["TIPO_PREZZO"]), "Fornitore": t["FORNITORE"],
+        "Mese prima fornitura": _month(t["MESE_INIZIO"]), "Status compensi": t["STATUS"].map(STATUS_LABELS),
+        "Compenso lordo (€)": t["LORDO"], "Tasse (€)": t["TASSE"], "Compenso netto (€)": t["NETTO"],
+    })
+
+
+# ------------------------------------------------------------------------------
+# Scrittura dello status compensi nel file clienti
+# ------------------------------------------------------------------------------
+
+def _customers_file_frame(res, overrides: dict) -> pd.DataFrame:
+    """Tabella nel formato del file clienti, ricostruita dai dati letti (usata quando non c'è un .xlsx da aggiornare)"""
+    d = res.data
+    status = [STATUS_LABELS[overrides.get(int(r), s)] if a else None
+              for r, s, a in zip(d["RIGA"], d["STATUS_COMPENSI"], d["CLIENTE_ATTIVO"])]
+    return pd.DataFrame({
+        "Luce/Gas": _title(d["TIPO"]), "Nome": d["NOME"], "Cognome": d["COGNOME"],
+        "Fisso/Variabile": _title(d["TIPO_PREZZO"]), "Prezzo": d["PREZZO"], "CCV": d["CCV"],
+        "Fornitore attuale": d["FORNITORE"], "Durata contratto in mesi": d["DURATA"],
+        "Mese prima fornitura": d["MESE_INIZIO"], "Erogazione bolletta": d["EROGAZIONE"], "Info": d["INFO"],
+        "Fisso/Variabile Precedente": _title(d["TIPO_PREZZO_PREC"]), "Prezzo Precedente": d["PREZZO_PREC"],
+        "CCV Precedente": d["CCV_PREC"], "Fornitore Precedente": d["FORNITORE_PREC"],
+        "Cliente": d["CLIENTE_ATTIVO"].map({True: "Sì", False: "No"}), "Status compensi": status,
+    })
+
+
+def updated_customers_workbook(res, overrides: dict | None = None) -> bytes:
+    """Excel clienti con la colonna "Status compensi" aggiornata. Se il file caricato è un .xlsx lo modifica in
+    place (formati e menu a tendina restano); altrimenti (CSV, dati di esempio) ne crea uno nuovo."""
+    from .loader import CUSTOMER_ALIASES, norm_header
+
+    overrides = overrides or {}
+    path = Path(res.path) if res.path else None
+    if path is None or path.suffix.lower() != ".xlsx" or not path.exists():
+        return _bytes(_data_workbook("clienti", _customers_file_frame(res, overrides)))
+
+    wb = load_workbook(path)
+    ws = wb[res.sheet] if res.sheet in wb.sheetnames else wb.active
+    headers = {norm_header(c.value): c.column for c in ws[1] if c.value is not None}
+    col = next((headers[a] for a in CUSTOMER_ALIASES["STATUS_COMPENSI"] if a in headers), None)
+    if col is None:                                              # la colonna non c'è ancora: la aggiungo
+        col = ws.max_column + 1
+        head, left = ws.cell(row=1, column=col, value="Status compensi"), ws.cell(row=1, column=col - 1)
+        for attr in ("font", "fill", "border", "alignment"):
+            setattr(head, attr, copy(getattr(left, attr)))
+        ws.column_dimensions[get_column_letter(col)].width = 18
+    for riga, status, active in zip(res.data["RIGA"], res.data["STATUS_COMPENSI"], res.data["CLIENTE_ATTIVO"]):
+        if not active:
+            continue                                             # i prospect non hanno compensi
+        cell = ws.cell(row=int(riga), column=col)
+        cell.value = STATUS_LABELS[overrides.get(int(riga), status)]
+        if col > 1:
+            neighbour = ws.cell(row=int(riga), column=col - 1)
+            for attr in ("font", "border", "alignment"):
+                setattr(cell, attr, copy(getattr(neighbour, attr)))
+    letter = get_column_letter(col)
+    already = any(d.formula1 == '"Da ricevere,Ricevuto"' and f"{letter}2" in d.sqref
+                  for d in ws.data_validations.dataValidation)
+    if not already:                                             # il menu a tendina c'è già se la colonna esisteva
+        dv = DataValidation(type="list", formula1='"Da ricevere,Ricevuto"', allow_blank=True)
+        ws.add_data_validation(dv)
+        dv.add(f"{letter}2:{letter}1000")
+    return _bytes(wb)
+
+
 # ------------------------------------------------------------------------------
 # Excel dei risultati
 # ------------------------------------------------------------------------------
 
 def results_workbook(cmp: Comparison | None, issues: pd.DataFrame | None = None,
-                     bt: Backtest | None = None) -> bytes:
+                     bt: Backtest | None = None, compensi: Compensi | None = None) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Riepilogo"
@@ -445,6 +560,35 @@ def results_workbook(cmp: Comparison | None, issues: pd.DataFrame | None = None,
             _put(ws, f"A{r}", label)
             _put(ws, f"B{r}", value, fmt=fmt)
             r += 1
+    if compensi is not None:
+        c = compensi.summary
+        r += 1
+        _put(ws, f"A{r}", f"Compensi ({c['lordo_contratto']:.2f} € lordi a contratto, tasse {c['tax_rate'] * 100:g}%)".replace(".", ","), BOLD)
+        r += 1
+        for label, value, fmt in [
+            ("Contratti", c["n"], "0"),
+            ("Già maturato: lordo (€)", c["lordo_ricevuto"], "#,##0.00"),
+            ("Già maturato: netto (€)", c["netto_ricevuto"], "#,##0.00"),
+            ("Da maturare: lordo (€)", c["lordo_da_ricevere"], "#,##0.00"),
+            ("Da maturare: netto (€)", c["netto_da_ricevere"], "#,##0.00"),
+            ("Totale: lordo (€)", c["lordo_totale"], "#,##0.00"),
+            ("Totale: netto (€)", c["netto_totale"], "#,##0.00"),
+        ]:
+            _put(ws, f"A{r}", label)
+            _put(ws, f"B{r}", value, fmt=fmt)
+            r += 1
+    if cmp.prospect_summary.get("n"):
+        ps = cmp.prospect_summary
+        r += 1
+        _put(ws, f"A{r}", "Prospect (contratti non ancora sottoscritti)", BOLD)
+        r += 1
+        for label, value in [("Prospect", ps["n"]), ("Da contattare", ps["n_contattare"]),
+                             (f"   di cui contratto in scadenza entro {cmp.prospect_expiry_months:g} mesi", ps["n_scadenza"]),
+                             (f"   di cui risparmio almeno {cmp.prospect_min_saving_pct:g}%", ps["n_risparmio"]),
+                             ("Da monitorare", ps["n_monitorare"]), ("Non valutabili", ps["n_nd"])]:
+            _put(ws, f"A{r}", label)
+            _put(ws, f"B{r}", value, fmt="0")
+            r += 1
     r += 1
     _put(ws, f"A{r}", "Nota", BOLD)
     _put(ws, f"A{r + 1}", DISCLAIMER, NOTE_FONT).alignment = Alignment(wrap_text=True, vertical="top")
@@ -468,6 +612,13 @@ def results_workbook(cmp: Comparison | None, issues: pd.DataFrame | None = None,
         _write_df(wb.create_sheet("Backtesting"), _pct(backtest_table(bt)),
                   widths={"Esito": 24, "Fornitore precedente": 20, "Fornitore attuale": 20, "Info": 18,
                           "Costo annuo con migliore offerta (€)": 20})
+    if len(cmp.prospects):
+        _write_df(wb.create_sheet("Prospect"), _pct(prospects_table(cmp)),
+                  widths={"Motivo": 70, "Miglior fornitore": 20, "Offerta": 20, "Fornitore attuale": 20, "Info": 18,
+                          "Avviso": 16, "Esito": 24})
+    if compensi is not None:
+        _write_df(wb.create_sheet("Compensi"), compensi_table(compensi),
+                  widths={"Status compensi": 16, "Fornitore": 20, "Info": 18})
     _write_df(wb.create_sheet("Alternative"), _pct(alternatives_table(cmp)),
               widths={"Cliente": 22, "Fornitore": 20, "Offerta": 20, "Info offerta": 24})
     _write_df(wb.create_sheet("Offerte fornitori"), offers_table(cmp), widths={"Fornitore": 22, "Offerta": 22, "Info": 24})

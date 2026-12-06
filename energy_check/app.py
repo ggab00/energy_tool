@@ -9,7 +9,7 @@ per cui esiste un'offerta più conveniente, ordina le opportunità per priorità
 
 import asyncio
 import os
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -20,30 +20,29 @@ from plotly.subplots import make_subplots
 from shiny import App, reactive, render, ui
 from shinywidgets import output_widget, render_widget
 
-from core import (BT_LABELS, DEFAULT_CONSUMPTION, ESITO_LABELS, PRIORITA_LABELS, PRIORITA_RANK, alternatives_table,
-                  backtest, backtest_table, compare, decimals_for, fmt_it, load_customers, load_suppliers,
-                  prepare_customers, prepare_suppliers, results_workbook, sample_customers_raw, sample_suppliers_raw)
+from core import (AVVISO_LABELS, AVVISO_RANK, BT_LABELS, DEFAULT_CONSUMPTION, ESITO_LABELS, GROSS_PER_CONTRACT,
+                  PRIORITA_LABELS, PRIORITA_RANK, STATUS_FROM_LABEL, STATUS_LABELS, TAX_RATE, alternatives_table,
+                  backtest, backtest_table, by_month, cached_pun, compare, compute_compensi, decimals_for, fmt_it,
+                  load_customers, load_pun, load_suppliers, prepare_customers, prepare_suppliers, results_workbook,
+                  sample_customers_raw, sample_suppliers_raw, updated_customers_workbook)
+from core import compensi_table as build_compensi_table
 from core import offers_table as build_offers_table
 from core import opportunities_table as build_opportunities_table
+from core import prospects_table as build_prospects_table
 from core import results_table as build_results_table
 from core.loader import COLUMN_LABELS, UNITS
+from core.pun import month_label
 
 APP_DIR = Path(__file__).parent
 
-FONT = "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, Roboto, Helvetica Neue, Arial, sans-serif"
+FONT = "Inter, Segoe UI, system-ui, -apple-system, Helvetica Neue, Arial, sans-serif"
+FONT_DISPLAY = "Plus Jakarta Sans, Inter, Segoe UI, system-ui, sans-serif"
 COLOR_TIPO = {"LUCE": "#00B8F5", "GAS": "#483698"}
 COLOR_PRICE_TYPE = {"FISSO": "#00338D", "VARIABILE": "#00B8F5"}
 COLOR_ESITO = {"ALERT": "#F59E0B", "OK": "#16A34A", "ND": "#9AA4B2"}
 COLOR_BT = {"PEGGIORATO": "#DC2626", "MIGLIORATO": "#16A34A", "INVARIATO": "#9AA4B2", "ND": "#D1D7E0"}
 BADGE_CLASS = {"ALERT": "ATTENZIONE", "OK": "OK", "ND": "ND"}
 PRIO_BADGE = {"ALTA": "KO", "MEDIA": "ATTENZIONE", "BASSA": "ND"}
-
-KPI_COLORS = {
-    "OK": ("#C6EFCE", "#006100"),
-    "ATTENZIONE": ("#FFEB9C", "#9C5700"),
-    "KO": ("#FFC7CE", "#9C0006"),
-    "INFO": ("#E8EEF8", "#00338D"),
-}
 
 DISCLAIMER = ("Il confronto riguarda il prezzo unitario della materia prima (€/kWh luce, €/Smc gas); con l'opzione CCV "
               "si confronta il costo annuo stimato. Non include oneri, imposte né le condizioni contrattuali. "
@@ -56,9 +55,8 @@ DISCLAIMER = ("Il confronto riguarda il prezzo unitario della materia prima (€
 # ==============================================================================
 
 def kpi_box(value, label, status, icon_name):
-    bg, fg = KPI_COLORS[status]
     return ui.div(
-        {"class": "rcc-kpi-box", "style": f"background:{bg}; color:{fg};"},
+        {"class": f"rcc-kpi-box kpi-{status}"},
         ui.div(icon_svg(icon_name), class_="rcc-kpi-icon"),
         ui.div(str(value), class_="rcc-kpi-count"),
         ui.div(label, class_="rcc-kpi-label"),
@@ -89,24 +87,24 @@ def alert_box(kind, icon_name, title, text):
 WELCOME_MD = """
 ### Benvenuto in Confronto Forniture Energia
 
-Lo strumento confronta i prezzi che pagano i tuoi clienti con le offerte dei fornitori, **ti avvisa quando
-qualche fornitore ha un prezzo più basso** e ti mostra quanto pagavano prima e quanto pagano ora.
+Confronta i prezzi dei tuoi clienti con le offerte dei fornitori, **ti avvisa quando qualcuno ha un prezzo più basso**,
+tiene il conto dei tuoi **compensi** e segue il **PUN** reale.
 
 **Come si usa**
 
-1. Carica il file **Clienti** (Excel): una riga per fornitura (luce e gas sono due righe) con
+1. Carica il file **Clienti** (Excel): una riga per contratto (luce e gas sono due righe) con
    *Luce/Gas, Nome, Cognome, Fisso/Variabile, Prezzo*. Le altre colonne sono facoltative ma sbloccano altre analisi:
-   *CCV*, *Durata contratto in mesi* e *Mese prima fornitura* (scadenza del contratto),
-   *Info*, e le colonne *Precedente* per il backtesting.
+   *CCV*, *Durata contratto in mesi* e *Mese prima fornitura* (scadenza), *Info*, le colonne *Precedente* (backtesting),
+   **Cliente** (Sì/No) e **Status compensi** (Da ricevere/Ricevuto).
 2. Carica il file **Fornitori** (Excel): una riga per offerta con *Luce/Gas, Fornitore, Fisso/Variabile, Prezzo*
    (facoltative: *Offerta, CCV, Durata, Erogazione, Info*).
-3. Premi **Esegui confronto**: compare l'elenco dei clienti che possono migliorare l'offerta. Nelle schede trovi
-   *Confronto e Alert*, *Opportunità* (con priorità), *Backtesting* e *Fornitori*.
+3. Premi **Esegui confronto**: un popup ti mostra i clienti che possono migliorare l'offerta e i prospect da ricontattare.
 
-Non hai i file sotto mano? Premi **Carica dati di esempio**.
+**Le sezioni**: *Confronto e Alert* · *Opportunità* (priorità) · *Prospect* (contratti non ancora sottoscritti:
+**Cliente = No**) · *Compensi* (41 € lordi a contratto, 20% di tasse) · *Backtesting* · *Fornitori* (con il PUN aggiornato).
 
-Il confronto avviene a parità di commodity (luce con luce, gas con gas) e, se lo lasci attivo, di tipologia di prezzo
-(fisso con fisso, variabile con variabile). I prezzi sono unitari: €/kWh per la luce, €/Smc per il gas.
+Non hai i file sotto mano? Premi **Carica dati di esempio**. Il confronto avviene a parità di commodity e, se vuoi, di
+tipologia di prezzo. I prezzi sono unitari: €/kWh per la luce, €/Smc per il gas.
 """
 
 
@@ -217,6 +215,64 @@ app_ui = ui.page_navbar(
     ),
 
     # -------------------------------------------------------------------------
+    # Scheda: prospect (contratti non ancora sottoscritti)
+    # -------------------------------------------------------------------------
+    ui.nav_panel(
+        ui.span(icon_svg("binoculars"), " Prospect"),
+        ui.layout_sidebar(
+            ui.sidebar(
+                ui.h3(icon_svg("bell"), " Quando avvisarmi"),
+                ui.input_numeric("pro_expiry", "Il contratto scade entro (mesi)", value=3, min=0, max=60, step=1),
+                ui.input_numeric("pro_saving", "... oppure il risparmio è almeno (%)", value=10, min=0, max=100,
+                                 step=1),
+                ui.p("Sono i contratti non ancora sottoscritti (colonna Cliente = No) di cui hai l'ultima bolletta. "
+                     "Compaiono solo qui, non nelle altre sezioni.", class_="energy-note"),
+                ui.hr(),
+                ui.input_checkbox_group("f_avviso", "Mostra", choices={
+                    "CONTATTARE": "Da contattare", "MONITORARE": "Da monitorare", "ND": "Non valutabili"},
+                    selected=["CONTATTARE", "MONITORARE", "ND"]),
+                width=300,
+            ),
+            ui.output_ui("pro_body"),
+        ),
+        value="prospect",
+    ),
+
+    # -------------------------------------------------------------------------
+    # Scheda: compensi
+    # -------------------------------------------------------------------------
+    ui.nav_panel(
+        ui.span(icon_svg("coins"), " Compensi"),
+        ui.layout_sidebar(
+            ui.sidebar(
+                ui.h3(icon_svg("sliders"), " Compenso per contratto"),
+                ui.input_numeric("comp_gross", "Compenso lordo (€)", value=int(GROSS_PER_CONTRACT), min=0, step=1),
+                ui.input_numeric("comp_tax", "Tasse (%)", value=int(round(TAX_RATE * 100)), min=0, max=100, step=1),
+                ui.hr(),
+                ui.h3(icon_svg("filter"), " Filtri tabella"),
+                ui.input_checkbox_group("f_comp_status", "Status compensi", choices={
+                    "DA_RICEVERE": "Da ricevere", "RICEVUTO": "Ricevuto"}, selected=["DA_RICEVERE", "RICEVUTO"]),
+                ui.input_checkbox_group("f_comp_tipo", "Tipo di fornitura", choices={"LUCE": "Luce", "GAS": "Gas"},
+                                        selected=["LUCE", "GAS"]),
+                ui.hr(),
+                ui.h3(icon_svg("check-double"), " Aggiorna lo status"),
+                ui.p("Seleziona uno o più contratti nella tabella, poi:", class_="energy-note"),
+                ui.input_action_button("comp_mark_done", ui.span(icon_svg("circle-check"), " Segna come ricevuto"),
+                                       class_="btn-success w-100"),
+                ui.input_action_button("comp_mark_todo", ui.span(icon_svg("hourglass-half"), " Segna da ricevere"),
+                                       class_="btn-secondary w-100"),
+                ui.download_button("dl_customers", ui.span(icon_svg("file-excel"), " Scarica Excel clienti aggiornato"),
+                                   class_="btn-info w-100"),
+                ui.p("Lo status vive nella colonna «Status compensi» del file clienti: per conservare le modifiche "
+                     "scarica il file aggiornato.", class_="energy-note"),
+                width=320,
+            ),
+            ui.output_ui("comp_body"),
+        ),
+        value="compensi",
+    ),
+
+    # -------------------------------------------------------------------------
     # Scheda 4: backtesting
     # -------------------------------------------------------------------------
     ui.nav_panel(
@@ -234,15 +290,30 @@ app_ui = ui.page_navbar(
     ),
 
     # -------------------------------------------------------------------------
-    # Scheda 5: fornitori
+    # Scheda: fornitori (con il PUN)
     # -------------------------------------------------------------------------
     ui.nav_panel(
         ui.span(icon_svg("building"), " Fornitori"),
         ui.layout_sidebar(
             ui.sidebar(
-                ui.h3(icon_svg("sliders"), " Grafico"),
+                ui.h3(icon_svg("bolt"), " PUN"),
+                ui.input_action_button("pun_refresh", ui.span(icon_svg("arrows-rotate"), " Aggiorna PUN da GME"),
+                                       class_="btn-primary w-100"),
+                ui.input_numeric("pun_manual", "PUN manuale (€/MWh)", value=None, min=0, step=1),
+                ui.p("Lascia vuoto per usare il dato GME. Se la rete aziendale blocca il sito GME, inserisci qui il "
+                     "valore a mano.", class_="energy-note"),
+                ui.hr(),
+                ui.h3(icon_svg("sliders"), " Grafico offerte"),
                 ui.input_select("sup_tipo", "Tipo di fornitura", choices={"LUCE": "Luce", "GAS": "Gas"}),
                 width=300,
+            ),
+            ui.layout_columns(ui.output_ui("pun_hero"), ui.output_ui("pun_stats"), col_widths=[5, 7]),
+            ui.layout_columns(
+                ui.card(ui.card_header(ui.span(icon_svg("chart-line"), " PUN giornaliero, ultimi 30 giorni")),
+                        output_widget("chart_pun_daily")),
+                ui.card(ui.card_header(ui.span(icon_svg("chart-column"), " PUN medio mensile")),
+                        output_widget("chart_pun_monthly")),
+                col_widths=[7, 5],
             ),
             ui.card(
                 ui.card_header(ui.span(icon_svg("chart-column"), " Prezzi offerti e prezzi dei clienti")),
@@ -262,9 +333,11 @@ app_ui = ui.page_navbar(
         ui.input_action_button("shutdown", ui.span(icon_svg("power-off"), " Chiudi"), class_="btn-shutdown")
     ),
     header=ui.TagList(
+        ui.include_css(APP_DIR / "www" / "fonts.css"),
         ui.include_css(APP_DIR / "www" / "custom_styles.css"),
         ui.include_css(APP_DIR / "www" / "app_overrides.css"),
         ui.include_css(APP_DIR / "www" / "energy.css"),
+        ui.include_css(APP_DIR / "www" / "theme.css"),
         ui.tags.script("""
 Shiny.addCustomMessageHandler('energy_shutdown', function(message) {
   var page = document.createElement('div');
@@ -359,10 +432,16 @@ Shiny.addCustomMessageHandler('energy_clear_files', function(message) {
 
 def style_fig(fig, title, height=380):
     fig.update_layout(
-        template="plotly_white", height=height, font=dict(family=FONT, size=13, color="#1A1F2C"),
-        title=dict(text=title, font=dict(size=15)), separators=",.",
-        legend=dict(orientation="h", y=-0.2), margin=dict(l=60, r=20, t=50, b=50),
+        template="plotly_white", height=height, font=dict(family=FONT, size=13, color="#1b2547"),
+        title=dict(text=title, font=dict(family=FONT_DISPLAY, size=15, color="#1b2547")), separators=",.",
+        legend=dict(orientation="h", y=-0.2, font=dict(size=12)), margin=dict(l=60, r=20, t=50, b=50),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        hoverlabel=dict(font=dict(family=FONT, size=13), bgcolor="white", bordercolor="#c9d3ee"),
     )
+    try:  # angoli arrotondati sulle barre (plotly recente)
+        fig.update_traces(marker_cornerradius=7, selector=dict(type="bar"))
+    except (ValueError, TypeError):
+        pass
     return fig
 
 
@@ -405,42 +484,91 @@ def _num(value, default):
     return default if value is None or (isinstance(value, float) and np.isnan(value)) else float(value)
 
 
-def opportunity_modal(cmp):
-    """Popup con i clienti che possono migliorare l'offerta (i primi 10 per priorità e risparmio)"""
-    d = cmp.customers[cmp.customers["ESITO"] == "ALERT"].copy()
-    d["_rank"] = d["PRIORITA"].map(PRIORITA_RANK)
-    d = d.sort_values(["_rank", "RISPARMIO_PCT"], ascending=[True, False])
-    sm = cmp.summary
-    rows = []
-    for r in d.head(10).itertuples():
-        offer = r.MIGLIOR_FORNITORE + (f" · {r.MIGLIORE_OFFERTA}" if r.MIGLIORE_OFFERTA else "")
-        sub = tipo_label(r.TIPO, r.TIPO_PREZZO) + (f" · {r.INFO}" if r.INFO else "")
-        rows.append(ui.tags.tr(
-            ui.tags.td(status_badge(PRIORITA_LABELS[r.PRIORITA], PRIO_BADGE[r.PRIORITA])),
-            ui.tags.td(ui.tags.strong(r.CLIENTE), ui.tags.div(sub, class_="opp-sub")),
-            ui.tags.td(f"{fmt_it(r.PREZZO_ATTUALE, 4)} → {fmt_it(r.PREZZO_MIGLIORE, 4)} {r.UNITA}"),
-            ui.tags.td(offer),
-            ui.tags.td(f"-{fmt_it(r.RISPARMIO_PCT, 1)}%", class_="opp-pct"),
-        ))
-    saving = "" if np.isnan(sm["risparmio_annuo"]) else \
-        f" Risparmio annuo stimato complessivo: {fmt_it(sm['risparmio_annuo'], 0)} €."
-    more = len(d) - 10
-    return ui.modal(
-        ui.div(f"{sm['n_alta']} con priorità alta, {sm['n_media']} media, {sm['n_bassa']} bassa." + saving,
-               class_="opp-modal-intro"),
-        ui.div(ui.tags.table(
-            ui.tags.thead(ui.tags.tr(*[ui.tags.th(h) for h in
-                                       ("Priorità", "Cliente", "Prezzo attuale → migliore", "Miglior offerta", "Risparmio")])),
-            ui.tags.tbody(*rows), class_="opp-modal-table"), class_="opp-modal-scroll"),
-        ui.div("... e un altro cliente nella scheda Opportunità." if more == 1 else
-               f"... e altri {more} clienti nella scheda Opportunità.", class_="opp-more") if more > 0 else None,
-        title=ui.span(icon_svg("triangle-exclamation"), f" {sm['n_alert']} clienti possono migliorare l'offerta"),
-        footer=ui.TagList(
-            ui.input_action_button("modal_go_opp", ui.span(icon_svg("bullseye"), " Vai alle opportunità"),
-                                   class_="btn-primary"),
-            ui.modal_button("Chiudi")),
-        size="l", easy_close=True,
+def eur(value, decimals: int = 2) -> str:
+    return f"{fmt_it(value, decimals)} €"
+
+
+def delta_text(pct) -> str:
+    return "" if pct is None or pd.isna(pct) else f"{'+' if pct > 0 else ''}{fmt_it(pct, 1)}%"
+
+
+def comp_card(kind, icon_name, title, sub, gross, net, foot_left, foot_right="", progress=None):
+    """Riquadro colorato dei compensi: lordo e netto affiancati"""
+    return ui.div(
+        {"class": f"comp-card comp-{kind}"},
+        ui.div(ui.div(icon_svg(icon_name), class_="comp-icon"),
+               ui.div(ui.div(title, class_="comp-title"), ui.div(sub, class_="comp-sub")), class_="comp-head"),
+        ui.div(
+            ui.div(ui.div("Lordo", class_="comp-amount-label"),
+                   ui.div(fmt_it(gross, 2), ui.tags.small("€"), class_="comp-amount-value"), class_="comp-amount"),
+            ui.div(ui.div("Netto", class_="comp-amount-label"),
+                   ui.div(fmt_it(net, 2), ui.tags.small("€"), class_="comp-amount-value"), class_="comp-amount"),
+            class_="comp-amounts"),
+        ui.div(ui.span(foot_left), ui.span(foot_right), class_="comp-foot"),
+        ui.div(ui.span(style=f"width:{min(100, max(0, progress)):.0f}%"), class_="comp-progress")
+        if progress is not None else None,
     )
+
+
+def opportunity_modal(cmp):
+    """Popup dopo il confronto: clienti che possono migliorare l'offerta e prospect da ricontattare"""
+    sm, ps = cmp.summary, cmp.prospect_summary
+    sections, buttons = [], []
+
+    if sm["n_alert"]:
+        d = cmp.customers[cmp.customers["ESITO"] == "ALERT"].copy()
+        d["_rank"] = d["PRIORITA"].map(PRIORITA_RANK)
+        d = d.sort_values(["_rank", "RISPARMIO_PCT"], ascending=[True, False])
+        rows = []
+        for r in d.head(8).itertuples():
+            offer = r.MIGLIOR_FORNITORE + (f" · {r.MIGLIORE_OFFERTA}" if r.MIGLIORE_OFFERTA else "")
+            sub = tipo_label(r.TIPO, r.TIPO_PREZZO) + (f" · {r.INFO}" if r.INFO else "")
+            rows.append(ui.tags.tr(
+                ui.tags.td(status_badge(PRIORITA_LABELS[r.PRIORITA], PRIO_BADGE[r.PRIORITA])),
+                ui.tags.td(ui.tags.strong(r.CLIENTE), ui.tags.div(sub, class_="opp-sub")),
+                ui.tags.td(f"{fmt_it(r.PREZZO_ATTUALE, 4)} → {fmt_it(r.PREZZO_MIGLIORE, 4)} {r.UNITA}"),
+                ui.tags.td(offer),
+                ui.tags.td(f"-{fmt_it(r.RISPARMIO_PCT, 1)}%", class_="opp-pct"),
+            ))
+        saving = "" if np.isnan(sm["risparmio_annuo"]) else \
+            f" Risparmio annuo stimato complessivo: {fmt_it(sm['risparmio_annuo'], 0)} €."
+        more = len(d) - 8
+        sections += [
+            ui.div(icon_svg("bullseye"), f" {sm['n_alert']} clienti possono migliorare l'offerta", class_="opp-modal-section"),
+            ui.div(f"{sm['n_alta']} con priorità alta, {sm['n_media']} media, {sm['n_bassa']} bassa." + saving,
+                   class_="opp-modal-intro"),
+            ui.div(ui.tags.table(
+                ui.tags.thead(ui.tags.tr(*[ui.tags.th(h) for h in (
+                    "Priorità", "Cliente", "Prezzo attuale → migliore", "Miglior offerta", "Risparmio")])),
+                ui.tags.tbody(*rows), class_="opp-modal-table"), class_="opp-modal-scroll"),
+            (ui.div("... e un altro cliente nella scheda Opportunità." if more == 1 else
+                    f"... e altri {more} clienti nella scheda Opportunità.", class_="opp-more") if more > 0 else None),
+        ]
+        buttons.append(ui.input_action_button("modal_go_opp", ui.span(icon_svg("bullseye"), " Vai alle opportunità"),
+                                              class_="btn-primary"))
+
+    if ps.get("n_contattare"):
+        p = cmp.prospects[cmp.prospects["AVVISO"] == "CONTATTARE"].sort_values("MESI_A_SCADENZA", na_position="last")
+        rows = []
+        for r in p.head(6).itertuples():
+            sub = tipo_label(r.TIPO, r.TIPO_PREZZO) + (f" · {r.INFO}" if r.INFO else "")
+            rows.append(ui.tags.tr(
+                ui.tags.td(ui.tags.strong(r.CLIENTE), ui.tags.div(sub, class_="opp-sub")),
+                ui.tags.td(r.MOTIVO)))
+        more = len(p) - 6
+        sections += [
+            ui.div(icon_svg("binoculars"), f" {ps['n_contattare']} prospect da ricontattare", class_="opp-modal-section"),
+            ui.div(ui.tags.table(
+                ui.tags.thead(ui.tags.tr(ui.tags.th("Prospect"), ui.tags.th("Perché"))),
+                ui.tags.tbody(*rows), class_="opp-modal-table"), class_="opp-modal-scroll"),
+            (ui.div(f"... e altri {more} nella scheda Prospect.", class_="opp-more") if more > 0 else None),
+        ]
+        buttons.append(ui.input_action_button("modal_go_pro", ui.span(icon_svg("binoculars"), " Vai ai prospect"),
+                                              class_="btn-primary"))
+
+    return ui.modal(
+        *sections, title=ui.span(icon_svg("triangle-exclamation"), " Opportunità trovate"),
+        footer=ui.TagList(*buttons, ui.modal_button("Chiudi")), size="l", easy_close=True)
 
 
 # ==============================================================================
@@ -450,6 +578,43 @@ def opportunity_modal(cmp):
 def server(input, output, session):
     rv_customers = reactive.Value(None)   # LoadResult
     rv_suppliers = reactive.Value(None)
+    rv_status = reactive.Value({})        # status compensi modificati nell'app: {riga: "RICEVUTO" | "DA_RICEVERE"}
+
+    # -------------------------------------------------------------------------
+    # PUN: scarico in background (non blocca l'app), con dato su disco/riferimento mostrato subito
+    # -------------------------------------------------------------------------
+    rv_pun = reactive.Value(cached_pun())
+    pun_refreshing = reactive.Value(False)
+
+    @reactive.extended_task
+    async def pun_task(force: bool):
+        return await asyncio.to_thread(load_pun, force=force)
+
+    @reactive.effect
+    def _pun_startup():
+        pun_task(False)
+
+    @reactive.effect
+    @reactive.event(input.pun_refresh)
+    def _pun_refresh():
+        pun_refreshing.set(True)
+        pun_task(True)
+        ui.notification_show("Aggiorno il PUN dal sito GME...", type="message", duration=3)
+
+    @reactive.effect
+    def _pun_store():
+        try:
+            data = pun_task.result()
+        except Exception:      # ancora in corso, o nessun risultato: resta quello mostrato
+            return
+        rv_pun.set(data)
+        with reactive.isolate():
+            if pun_refreshing.get():
+                pun_refreshing.set(False)
+                if data.source == "live" and not data.error:
+                    ui.notification_show("PUN aggiornato da GME.", type="message", duration=4)
+                else:
+                    ui.notification_show(f"PUN non aggiornato: {data.error or data.note}", type="warning", duration=10)
 
     # -------------------------------------------------------------------------
     # Caricamento
@@ -475,6 +640,7 @@ def server(input, output, session):
             ui.notification_show(f"Clienti: {e}", type="error", duration=12)
             return
         rv_customers.set(res)
+        rv_status.set({})
         _notify_load("Clienti", res)
 
     @reactive.effect
@@ -496,6 +662,7 @@ def server(input, output, session):
     @reactive.event(input.load_sample)
     async def _load_sample():
         rv_customers.set(prepare_customers(sample_customers_raw(), "Dati di esempio (clienti)"))
+        rv_status.set({})
         rv_suppliers.set(prepare_suppliers(sample_suppliers_raw(), "Dati di esempio (fornitori)"))
         await session.send_custom_message("energy_clear_files", {})
         ui.notification_show("Dati di esempio caricati (nomi e prezzi di fantasia).", type="message", duration=5)
@@ -503,6 +670,7 @@ def server(input, output, session):
     @reactive.effect
     @reactive.event(input.clear_all)
     async def _clear_all():
+        rv_status.set({})
         rv_customers.set(None)
         rv_suppliers.set(None)
         await session.send_custom_message("energy_clear_files", {})
@@ -526,7 +694,9 @@ def server(input, output, session):
             c.data, s.data, same_price_type=bool(input.same_type()), min_saving_pct=_num(input.min_saving(), 0.0),
             include_ccv=bool(input.include_ccv()), ccv_per_month=input.ccv_unit() != "anno",
             default_consumption={"LUCE": _num(input.cons_luce(), 0.0), "GAS": _num(input.cons_gas(), 0.0)},
-            priority_high_pct=_num(input.prio_high(), 10.0), expiry_months=_num(input.prio_expiry(), 3.0))
+            priority_high_pct=_num(input.prio_high(), 10.0), expiry_months=_num(input.prio_expiry(), 3.0),
+            prospect_expiry_months=_num(input.pro_expiry(), 3.0),
+            prospect_min_saving_pct=_num(input.pro_saving(), 10.0))
 
     @reactive.calc
     def bt():
@@ -554,8 +724,8 @@ def server(input, output, session):
             return
         cmp = comparison()
         ui.update_navset("navbar", selected="confronto")
-        if cmp.summary["n_alert"]:
-            ui.modal_show(opportunity_modal(cmp))   # popup con i clienti migliorabili
+        if cmp.summary["n_alert"] or cmp.prospect_summary.get("n_contattare"):
+            ui.modal_show(opportunity_modal(cmp))   # popup con clienti migliorabili e prospect da ricontattare
         else:
             ui.notification_show("Nessun fornitore caricato ha un prezzo più basso di quello dei clienti.",
                                  type="message", duration=8)
@@ -566,18 +736,31 @@ def server(input, output, session):
         ui.modal_remove()
         ui.update_navset("navbar", selected="opportunita")
 
+    @reactive.effect
+    @reactive.event(input.modal_go_pro, input.go_prospect)
+    def _go_prospects():
+        ui.modal_remove()
+        ui.update_navset("navbar", selected="prospect")
+
     @render.ui
     def opp_pill():
-        """Indicatore sempre visibile in alto: quanti clienti possono migliorare l'offerta"""
+        """Indicatori sempre visibili in alto: clienti migliorabili e prospect da ricontattare"""
         cmp = comparison()
         if cmp is None:
             return None
-        n = cmp.summary["n_alert"]
+        n, n_pro = cmp.summary["n_alert"], cmp.prospect_summary.get("n_contattare", 0)
+        pills = []
         if n == 0:
-            return ui.span(icon_svg("circle-check"), " Nessuna opportunità", class_="opp-pill opp-pill-ok")
-        return ui.input_action_link(
-            "go_opp", ui.span(icon_svg("bell"), f" {n} client{'e' if n == 1 else 'i'} migliorabil{'e' if n == 1 else 'i'}"),
-            class_="opp-pill")
+            pills.append(ui.span(icon_svg("circle-check"), " Nessuna opportunità", class_="opp-pill opp-pill-ok"))
+        else:
+            pills.append(ui.input_action_link(
+                "go_opp", ui.span(icon_svg("bell"), f" {n} client{'e' if n == 1 else 'i'} migliorabil{'e' if n == 1 else 'i'}"),
+                class_="opp-pill"))
+        if n_pro:
+            pills.append(ui.input_action_link(
+                "go_prospect", ui.span(icon_svg("binoculars"), f" {n_pro} prospect da ricontattare"),
+                class_="opp-pill opp-pill-prospect"))
+        return ui.div(*pills, style="display:flex; align-items:center; flex-wrap:wrap; gap:2px;")
 
     # -------------------------------------------------------------------------
     # Scheda 1: stato file e anteprima
@@ -628,6 +811,9 @@ def server(input, output, session):
             "Erogazione": d["EROGAZIONE"], "Consumo annuo": d["CONSUMO"],
             "Fisso/Var. precedente": d["TIPO_PREZZO_PREC"].str.title(), "Prezzo precedente": d["PREZZO_PREC"],
             "CCV precedente": d["CCV_PREC"], "Fornitore precedente": d["FORNITORE_PREC"],
+            "Cliente": d["CLIENTE_ATTIVO"].map({True: "Sì", False: "No"}),
+            "Status compensi": [STATUS_LABELS[rv_status.get().get(int(r), st)] if a else ""
+                                for r, st, a in zip(d["RIGA"], d["STATUS_COMPENSI"], d["CLIENTE_ATTIVO"])],
         })
         df = drop_empty_cols(df, keep=("Prezzo",))
         return render.DataGrid(display_table(df), filters=False, width="100%")
@@ -771,7 +957,7 @@ def server(input, output, session):
                 hovertemplate="%{y}<br>Risparmio: %{x:.1f}%<br>Prezzo attuale: %{customdata[0]} %{customdata[2]}"
                               "<br>Migliore offerta: %{customdata[1]} %{customdata[2]}<extra></extra>",
             )
-        fig.update_xaxes(title="Risparmio rispetto al costo attuale (%)", ticksuffix="%", gridcolor="#E5E5E5",
+        fig.update_xaxes(title="Risparmio rispetto al costo attuale (%)", ticksuffix="%", gridcolor="#E8ECF6",
                          range=[0, float(d["RISPARMIO_PCT"].max()) * 1.9])
         fig.update_yaxes(automargin=True)
         style_fig(fig, "", height=max(320, 70 + 34 * len(d)))
@@ -796,7 +982,7 @@ def server(input, output, session):
                         line=dict(color="#FFFFFF", width=2)), text=[n or "" for n in counts], textposition="inside",
                         hovertemplate="%{x}<br>" + ESITO_LABELS[code] + ": %{y}<extra></extra>")
         fig.update_layout(barmode="stack", bargap=0.35)
-        fig.update_yaxes(title="N. clienti", gridcolor="#E5E5E5", dtick=1)
+        fig.update_yaxes(title="N. clienti", gridcolor="#E8ECF6", dtick=1)
         style_fig(fig, "", height=340)
         fig.update_layout(title=None, margin=dict(l=50, r=10, t=10, b=70), legend=dict(orientation="h", y=-0.25))
         return responsive(fig)
@@ -833,8 +1019,8 @@ def server(input, output, session):
                     hovertemplate="%{text}<br>Prezzo attuale: %{x:.4f}<br>Miglior prezzo offerto: %{y:.4f}<extra></extra>",
                     row=1, col=i)
                 legend_done.add(code)
-            fig.update_xaxes(title_text="Prezzo attuale", range=[lo, hi], gridcolor="#E5E5E5", row=1, col=i)
-            fig.update_yaxes(title_text="Miglior prezzo offerto", range=[lo, hi], gridcolor="#E5E5E5", row=1, col=i)
+            fig.update_xaxes(title_text="Prezzo attuale", range=[lo, hi], gridcolor="#E8ECF6", row=1, col=i)
+            fig.update_yaxes(title_text="Miglior prezzo offerto", range=[lo, hi], gridcolor="#E8ECF6", row=1, col=i)
         style_fig(fig, "", height=370)
         fig.update_layout(title=None, margin=dict(l=60, r=10, t=40, b=70), legend=dict(orientation="h", y=-0.25))
         return responsive(fig)
@@ -852,7 +1038,7 @@ def server(input, output, session):
             y=g.index, x=g["n"], orientation="h", marker=dict(color="#00338D"), text=g["n"], textposition="outside",
             customdata=g["annuo"].map(lambda v: "n.d." if pd.isna(v) or v == 0 else f"{fmt_it(v, 0)} €"),
             hovertemplate="%{y}<br>Migliore per %{x} clienti<br>Risparmio annuo stimato: %{customdata}<extra></extra>"))
-        fig.update_xaxes(title="Clienti per cui è l'offerta migliore", gridcolor="#E5E5E5", dtick=1,
+        fig.update_xaxes(title="Clienti per cui è l'offerta migliore", gridcolor="#E8ECF6", dtick=1,
                          range=[0, float(g["n"].max()) * 1.2])
         fig.update_yaxes(automargin=True)
         style_fig(fig, "", height=370)
@@ -1071,7 +1257,7 @@ def server(input, output, session):
             fig.add_bar(x=labels, y=t[col], name=name, marker=dict(color=color, line=dict(color="#FFFFFF", width=1.5)),
                         hovertemplate="%{x}<br>" + name + ": %{y:.4f} " + UNITS[tipo] + "<extra></extra>")
         fig.update_layout(barmode="group", bargap=0.25)
-        fig.update_yaxes(title=f"Prezzo ({UNITS[tipo]})", gridcolor="#E5E5E5",
+        fig.update_yaxes(title=f"Prezzo ({UNITS[tipo]})", gridcolor="#E8ECF6",
                          range=[0, float(t[["PREZZO_PREC", "PREZZO_ATTUALE"]].max().max()) * 1.15])
         style_fig(fig, "", height=380)
         fig.update_layout(title=None, margin=dict(l=60, r=10, t=10, b=90), legend=dict(orientation="h", y=-0.3))
@@ -1091,7 +1277,7 @@ def server(input, output, session):
             text=[f"{'+' if v > 0 else ''}{fmt_it(v, 1)}%" for v in t["VAR_RIF_PCT"]], textposition="outside",
             cliponaxis=False, hovertemplate="%{y}<br>Variazione: %{x:.1f}%<extra></extra>"))
         span = max(abs(float(t["VAR_RIF_PCT"].min())), abs(float(t["VAR_RIF_PCT"].max())), 1.0)
-        fig.update_xaxes(title="Variazione rispetto a prima (%)", ticksuffix="%", gridcolor="#E5E5E5",
+        fig.update_xaxes(title="Variazione rispetto a prima (%)", ticksuffix="%", gridcolor="#E8ECF6",
                          range=[-span * 2.1, span * 1.7], zeroline=True, zerolinecolor="#1A1F2C")
         fig.update_yaxes(automargin=True)
         style_fig(fig, "", height=max(340, 80 + 30 * len(t)))
@@ -1116,7 +1302,7 @@ def server(input, output, session):
                         text=[int(series.get(n, 0)) or "" for n in names], textposition="outside",
                         hovertemplate="%{x}<br>" + label + ": %{y} clienti<extra></extra>")
         fig.update_layout(barmode="group", bargap=0.3)
-        fig.update_yaxes(title="N. forniture", gridcolor="#E5E5E5", dtick=1)
+        fig.update_yaxes(title="N. forniture", gridcolor="#E8ECF6", dtick=1)
         style_fig(fig, "", height=340)
         fig.update_layout(title=None, margin=dict(l=50, r=10, t=10, b=70), legend=dict(orientation="h", y=-0.3))
         return responsive(fig)
@@ -1184,9 +1370,22 @@ def server(input, output, session):
                 fig.add_scatter(x=[None], y=[None], mode="lines",
                                 line=dict(color=COLOR_PRICE_TYPE[tp], dash="dash", width=2),
                                 name=f"Prezzo medio clienti {tp.lower()}: {fmt_it(mean, 4)}")
+        top = float(d["PREZZO"].max())
+        if tipo == "LUCE":                                    # il PUN è il riferimento delle offerte luce
+            pun_mwh, pun_label, manual = _pun_value()
+            if pun_mwh:
+                fig.add_hline(y=pun_mwh / 1000, line=dict(color="#f59e0b", dash="dot", width=3))
+                fig.add_scatter(x=[None], y=[None], mode="lines", line=dict(color="#f59e0b", dash="dot", width=3),
+                                name=f"{pun_label}: {fmt_it(pun_mwh / 1000, 4)} €/kWh")
+                top = max(top, pun_mwh / 1000)
+            pun = rv_pun.get()
+            if pun.month_avg_mwh and not manual:
+                fig.add_hline(y=pun.month_avg_kwh, line=dict(color="#8b95b3", dash="dashdot", width=2))
+                fig.add_scatter(x=[None], y=[None], mode="lines", line=dict(color="#8b95b3", dash="dashdot", width=2),
+                                name=f"PUN medio {pun.month_label}: {fmt_it(pun.month_avg_kwh, 4)} €/kWh")
+                top = max(top, pun.month_avg_kwh)
         fig.update_layout(barmode="group", bargap=0.3)
-        fig.update_yaxes(title=f"Prezzo ({UNITS[tipo]})", gridcolor="#E5E5E5",
-                         range=[0, float(d["PREZZO"].max()) * 1.2])
+        fig.update_yaxes(title=f"Prezzo ({UNITS[tipo]})", gridcolor="#E8ECF6", range=[0, top * 1.2])
         style_fig(fig, f"Offerte {tipo.lower()} ordinate per prezzo", height=420)
         fig.update_layout(margin=dict(l=60, r=20, t=60, b=80))
         return responsive(fig)
@@ -1209,11 +1408,350 @@ def server(input, output, session):
         return render.DataGrid(display_table(df), filters=False, width="100%")
 
     # -------------------------------------------------------------------------
+    # Scheda Fornitori: PUN
+    # -------------------------------------------------------------------------
+    def _pun_value():
+        """(PUN in €/MWh, etichetta, è manuale?): il valore inserito a mano, se c'è, altrimenti quello di GME"""
+        pun = rv_pun.get()
+        manual = _num(input.pun_manual(), None)
+        if manual and manual > 0:
+            return manual, "PUN manuale", True
+        if pun.day is None:
+            return None, "", False
+        return pun.day_mwh, ("PUN di oggi" if pun.day == date.today() else f"PUN del {pun.day:%d/%m/%Y}"), False
+
+    @render.ui
+    def pun_hero():
+        pun = rv_pun.get()
+        mwh, label, manual = _pun_value()
+        busy = pun_task.status() == "running"
+        if mwh is None:
+            return ui.div(ui.div(icon_svg("bolt"), " PUN Index GME", class_="pun-eyebrow"),
+                          ui.div("Non disponibile", class_="pun-value"), class_="pun-hero")
+        chips = []
+        if manual:
+            chips.append(ui.span(icon_svg("pen"), " Valore inserito a mano", class_="pun-chip"))
+        elif pun.day_change_pct is not None:
+            up = pun.day_change_pct > 0
+            chips.append(ui.span(icon_svg("arrow-trend-up" if up else "arrow-trend-down"),
+                                 f" {delta_text(pun.day_change_pct)} rispetto al giorno prima",
+                                 class_=f"pun-chip {'pun-chip-up' if up else 'pun-chip-down'}"))
+        if pun.source == "live":
+            when = f" · aggiornato il {pun.updated_at:%d/%m/%Y alle %H:%M}" if pun.updated_at else ""
+            source = ui.div(ui.span(class_="dot"), f"Fonte: GME{when}", class_="pun-source")
+        else:
+            source = ui.div(ui.span(class_="dot"), "Valore di riferimento, non aggiornato", class_="pun-source is-seed")
+        warning = None
+        if busy:
+            warning = ui.div("Aggiornamento dal sito GME in corso...", class_="pun-warning")
+        elif pun.source != "live":
+            warning = ui.div(pun.note + (f" Motivo: {pun.error}." if pun.error else ""), class_="pun-warning")
+        return ui.div(
+            ui.div(icon_svg("bolt"), " PUN Index GME", class_="pun-eyebrow"),
+            ui.div(fmt_it(mwh / 1000, 4), ui.span("€/kWh", class_="pun-unit"), class_="pun-value"),
+            ui.div(f"{fmt_it(mwh, 2)} €/MWh · {label}", class_="pun-sub"),
+            *chips, source, warning, class_="pun-hero")
+
+    @render.ui
+    def pun_stats():
+        pun = rv_pun.get()
+        last7 = float(pun.daily.tail(7)["MWH"].mean()) / 1000 if len(pun.daily) else None
+        month_note = f" · {delta_text(pun.month_change_pct)} vs {pun.prev_month_label}" if pun.month_change_pct is not None else ""
+        boxes = [
+            kpi_box("-" if pun.month_avg_mwh is None else fmt_it(pun.month_avg_kwh, 4),
+                    f"Media {pun.month_label} ({pun.month_days} giorni){month_note}", "INFO", "calendar-days"),
+            kpi_box("-" if pun.prev_month_mwh is None else fmt_it(pun.prev_month_mwh / 1000, 4),
+                    f"Mese precedente ({pun.prev_month_label})", "INFO", "calendar-check"),
+        ]
+        if pun.tomorrow_mwh is not None:
+            boxes.append(kpi_box(fmt_it(pun.tomorrow_mwh / 1000, 4), "PUN di domani (già pubblicato)", "ATTENZIONE",
+                                 "forward"))
+        else:
+            boxes.append(kpi_box("-" if last7 is None else fmt_it(last7, 4), "Media ultimi 7 giorni", "INFO", "chart-line"))
+        return ui.TagList(
+            ui.layout_columns(*boxes, col_widths=[4, 4, 4]),
+            ui.div("Valori in €/kWh (€/MWh diviso 1000). Il PUN di un giorno è la media dei prezzi orari del Mercato del "
+                   "Giorno Prima; quello del giorno dopo esce verso le 13. Fonte: Gestore dei Mercati Energetici (GME).",
+                   class_="energy-note"))
+
+    @render_widget
+    def chart_pun_daily():
+        pun = rv_pun.get()
+        d = pun.daily
+        if d.empty:
+            return responsive(message_fig("Nessun dato PUN disponibile"))
+        y = d["MWH"] / 1000
+        fig = go.Figure()
+        fig.add_scatter(x=d["DATA"], y=y, mode="lines+markers", name="PUN giornaliero",
+                        line=dict(color="#4b2fb3", width=3, shape="spline", smoothing=0.5),
+                        marker=dict(size=6, color="#4b2fb3"), fill="tozeroy", fillcolor="rgba(75,47,179,.10)",
+                        customdata=d["MWH"],
+                        hovertemplate="%{x|%d/%m/%Y}<br>%{y:.4f} €/kWh<br>%{customdata:.2f} €/MWh<extra></extra>")
+        if pun.month_avg_mwh:
+            fig.add_hline(y=pun.month_avg_kwh, line=dict(color="#f59e0b", dash="dash", width=2))
+            fig.add_scatter(x=[None], y=[None], mode="lines", line=dict(color="#f59e0b", dash="dash", width=2),
+                            name=f"Media {pun.month_label}: {fmt_it(pun.month_avg_kwh, 4)}")
+        fig.add_scatter(x=[d["DATA"].iloc[-1]], y=[y.iloc[-1]], mode="markers", name="Ultimo valore", hoverinfo="skip",
+                        marker=dict(size=15, color="#f59e0b", line=dict(color="white", width=3)))
+        fig.update_xaxes(tickformat="%d/%m", gridcolor="rgba(0,0,0,0)")
+        fig.update_yaxes(title="€/kWh", gridcolor="#E8ECF6", tickformat=".2f",
+                         range=[float(y.min()) * 0.85, float(y.max()) * 1.08])
+        style_fig(fig, "", height=360)
+        fig.update_layout(title=None, margin=dict(l=60, r=10, t=10, b=70), legend=dict(orientation="h", y=-0.22))
+        return responsive(fig)
+
+    @render_widget
+    def chart_pun_monthly():
+        m = rv_pun.get().monthly
+        if m.empty:
+            return responsive(message_fig("Nessun dato mensile disponibile"))
+        fig = go.Figure(go.Bar(
+            x=m["ETICHETTA"], y=m["MWH"] / 1000,
+            marker=dict(color=["#8b7bff" if part else "#00338D" for part in m["PARZIALE"]]),
+            text=[fmt_it(v / 1000, 3) for v in m["MWH"]], textposition="outside", cliponaxis=False,
+            customdata=["mese in corso, parziale" if part else "mese chiuso" for part in m["PARZIALE"]],
+            hovertemplate="%{x}<br>%{y:.4f} €/kWh<br>%{customdata}<extra></extra>"))
+        fig.update_yaxes(title="€/kWh", gridcolor="#E8ECF6", range=[0, float((m["MWH"] / 1000).max()) * 1.2],
+                         tickformat=".2f")
+        fig.update_xaxes(tickangle=-45)
+        style_fig(fig, "", height=360)
+        fig.update_layout(title=None, margin=dict(l=60, r=10, t=10, b=70))
+        return responsive(fig)
+
+    # -------------------------------------------------------------------------
+    # Scheda Prospect
+    # -------------------------------------------------------------------------
+    @render.ui
+    def pro_body():
+        cmp = comparison()
+        if cmp is None:
+            return ui.card(empty_state("binoculars", "Nessun prospect da mostrare",
+                                       "Carica i file dei clienti e dei fornitori e premi «Esegui confronto»."))
+        ps = cmp.prospect_summary
+        if ps["n"] == 0:
+            return ui.card(empty_state(
+                "binoculars", "Nessun prospect nel file clienti",
+                "Per i contratti non ancora sottoscritti, di cui hai l'ultima bolletta, scrivi «No» nella colonna "
+                "«Cliente»: li trovi qui e non nelle altre sezioni."))
+        months = f"{cmp.prospect_expiry_months:g}".replace(".", ",")
+        saving = f"{cmp.prospect_min_saving_pct:g}".replace(".", ",")
+        if ps["n_contattare"]:
+            banner = alert_box(
+                "warn", "bell", f"{ps['n_contattare']} prospect da ricontattare",
+                f"{ps['n_scadenza']} con contratto in scadenza entro {months} mesi · {ps['n_risparmio']} con un'offerta "
+                f"più conveniente di almeno il {saving}%.")
+        else:
+            banner = alert_box(
+                "ok", "circle-check", "Nessun prospect da ricontattare per ora",
+                f"Hanno ancora un'offerta buona: ti avviso se il contratto scade entro {months} mesi o se il risparmio "
+                f"arriva ad almeno il {saving}%.")
+        flag = lambda n: "ATTENZIONE" if n else "OK"  # noqa: E731
+        return ui.TagList(
+            banner,
+            ui.layout_columns(
+                kpi_box(ps["n"], "Prospect", "INFO", "binoculars"),
+                kpi_box(ps["n_contattare"], "Da contattare", flag(ps["n_contattare"]), "bell"),
+                kpi_box(ps["n_scadenza"], f"Contratto in scadenza entro {months} mesi", flag(ps["n_scadenza"]), "hourglass-half"),
+                kpi_box(ps["n_risparmio"], f"Risparmio di almeno il {saving}%", flag(ps["n_risparmio"]), "percent"),
+                col_widths=[3, 3, 3, 3]),
+            ui.card(ui.card_header(ui.span(icon_svg("binoculars"), " Contratti non ancora sottoscritti"),
+                                   ui.span("Prima quelli da contattare", class_="energy-note", style="margin:0;")),
+                    ui.output_data_frame("pro_table")),
+            ui.div("Un prospect è un contratto non ancora sottoscritto di cui hai l'ultima bolletta. Si confronta con "
+                   "le offerte come i clienti, ma non entra in Opportunità, Backtesting né Compensi.", class_="energy-note"))
+
+    @render.data_frame
+    def pro_table():
+        cmp = comparison()
+        if cmp is None:
+            return None
+        df = build_prospects_table(cmp)
+        keep = [AVVISO_LABELS[a] for a in (input.f_avviso() or [])]
+        df = df[df["Avviso"].isin(keep)].reset_index(drop=True)
+        if df.empty:
+            return None
+        df = drop_empty_cols(df, keep=("Avviso", "Prezzo attuale"))
+        styles = [
+            {"rows": list(df.index[df["Avviso"] == AVVISO_LABELS["CONTATTARE"]]), "style": {"background-color": "#FFF4D6"}},
+            {"rows": list(df.index[df["Avviso"] == AVVISO_LABELS["ND"]]), "style": {"color": "#6B7382"}},
+        ]
+        return render.DataGrid(display_table(df), filters=False, width="100%", styles=styles)
+
+    # -------------------------------------------------------------------------
+    # Scheda Compensi
+    # -------------------------------------------------------------------------
+    @reactive.calc
+    def compensi():
+        c = rv_customers.get()
+        if c is None:
+            return None
+        return compute_compensi(c.data, gross=_num(input.comp_gross(), GROSS_PER_CONTRACT),
+                                tax_rate=_num(input.comp_tax(), TAX_RATE * 100) / 100, overrides=rv_status.get())
+
+    comp_state = reactive.Value("none")   # none | empty | ok: il contenitore dei grafici cambia solo se cambia questo
+
+    @reactive.effect
+    def _track_comp():
+        c = compensi()
+        comp_state.set("none" if c is None else ("empty" if c.summary["n"] == 0 else "ok"))
+
+    @render.ui
+    def comp_body():
+        state = comp_state()
+        if state == "none":
+            return ui.card(empty_state(
+                "coins", "Carica il file dei clienti",
+                "I compensi si calcolano solo dal file clienti. Aggiungi le colonne «Cliente» (Sì/No) e "
+                "«Status compensi» (Da ricevere/Ricevuto)."))
+        if state == "empty":
+            return ui.card(empty_state("coins", "Nessun contratto sottoscritto",
+                                       "Nel file clienti non c'è nessuna riga con «Cliente = Sì»."))
+        return ui.TagList(
+            ui.output_ui("comp_rule"),
+            ui.output_ui("comp_cards"),
+            ui.layout_columns(
+                ui.card(ui.card_header(ui.span(icon_svg("chart-pie"), " Maturato e da maturare (netto)")),
+                        output_widget("chart_comp_donut")),
+                ui.card(ui.card_header(ui.span(icon_svg("chart-column"), " Compensi netti per mese di prima fornitura")),
+                        output_widget("chart_comp_month")),
+                col_widths=[5, 7]),
+            ui.card(ui.card_header(ui.span(icon_svg("list"), " Dettaglio contratti"),
+                                   ui.span("Seleziona i contratti e usa i pulsanti a sinistra per cambiare lo status",
+                                           class_="energy-note", style="margin:0;")),
+                    ui.output_data_frame("comp_table")))
+
+    @render.ui
+    def comp_rule():
+        c = compensi()
+        if c is None:
+            return None
+        sm = c.summary
+        return ui.div(
+            ui.span("Compenso lordo per contratto ", ui.tags.b(eur(sm["lordo_contratto"]))),
+            ui.span("Tasse ", ui.tags.b(f"{sm['tax_rate'] * 100:g}%".replace(".", ","))),
+            ui.span("Compenso netto per contratto ", ui.tags.b(eur(sm["netto_contratto"]))),
+            ui.span(ui.tags.b(str(sm["n"])), " contratti sottoscritti (Cliente = Sì)"), class_="comp-rule")
+
+    @render.ui
+    def comp_cards():
+        c = compensi()
+        if c is None:
+            return None
+        sm = c.summary
+        pct = sm["pct_ricevuto"]
+        return ui.layout_columns(
+            comp_card("done", "circle-check", "Già maturato", "Compensi già ricevuti",
+                      sm["lordo_ricevuto"], sm["netto_ricevuto"],
+                      f"{sm['n_ricevuti']} contratt{'o' if sm['n_ricevuti'] == 1 else 'i'} ricevut{'o' if sm['n_ricevuti'] == 1 else 'i'}"),
+            comp_card("todo", "hourglass-half", "Da maturare", "Compensi ancora da ricevere",
+                      sm["lordo_da_ricevere"], sm["netto_da_ricevere"],
+                      f"{sm['n_da_ricevere']} contratt{'o' if sm['n_da_ricevere'] == 1 else 'i'} da ricevere"),
+            comp_card("total", "sack-dollar", "Totale", "Maturato + da maturare",
+                      sm["lordo_totale"], sm["netto_totale"], f"{sm['n']} contratti",
+                      f"{fmt_it(pct, 0)}% già maturato", progress=pct),
+            col_widths=[4, 4, 4])
+
+    @render_widget
+    def chart_comp_donut():
+        c = compensi()
+        if c is None or c.summary["n"] == 0:
+            return responsive(go.Figure())
+        sm = c.summary
+        fig = go.Figure(go.Pie(
+            labels=["Già maturato", "Da maturare"], values=[sm["netto_ricevuto"], sm["netto_da_ricevere"]], hole=0.64,
+            sort=False, marker=dict(colors=["#12b886", "#ff8a1f"], line=dict(color="#FFFFFF", width=3)),
+            textinfo="percent", textfont=dict(family=FONT_DISPLAY, size=14, color="white"),
+            hovertemplate="%{label}: %{value:,.2f} € netti (%{percent})<extra></extra>"))
+        fig.add_annotation(text=f"<b>{fmt_it(sm['netto_totale'], 2)} €</b><br><span style='font-size:12px'>netto totale</span>",
+                           showarrow=False, font=dict(family=FONT_DISPLAY, size=20, color="#1b2547"))
+        style_fig(fig, "", height=360)
+        fig.update_layout(title=None, margin=dict(l=10, r=10, t=10, b=60), legend=dict(orientation="h", y=-0.05))
+        return responsive(fig)
+
+    @render_widget
+    def chart_comp_month():
+        c = compensi()
+        if c is None or c.summary["n"] == 0:
+            return responsive(go.Figure())
+        m = by_month(c)
+        months = list(dict.fromkeys(m["MESE"]))
+        labels = ["n.d." if pd.isna(x) else month_label(x) for x in months]
+        fig = go.Figure()
+        for status, color in (("RICEVUTO", "#12b886"), ("DA_RICEVERE", "#ff8a1f")):
+            sel = m[m["STATUS"] == status]
+            by = {k: v for k, v in zip(sel["MESE"], sel["NETTO"])}
+            n = {k: v for k, v in zip(sel["MESE"], sel["N"])}
+            fig.add_bar(x=labels, y=[by.get(x, 0) for x in months], name=STATUS_LABELS[status],
+                        marker=dict(color=color, line=dict(color="#FFFFFF", width=2)),
+                        text=[f"{fmt_it(by[x], 0)} €" if by.get(x) else "" for x in months], textposition="inside",
+                        textfont=dict(color="white", family=FONT_DISPLAY),
+                        customdata=[n.get(x, 0) for x in months],
+                        hovertemplate="%{x}<br>" + STATUS_LABELS[status] + ": %{y:.2f} € netti (%{customdata} contratti)<extra></extra>")
+        fig.update_layout(barmode="stack", bargap=0.3)
+        fig.update_yaxes(title="Compenso netto (€)", gridcolor="#E8ECF6")
+        style_fig(fig, "", height=360)
+        fig.update_layout(title=None, margin=dict(l=60, r=10, t=10, b=70), legend=dict(orientation="h", y=-0.2))
+        return responsive(fig)
+
+    @reactive.calc
+    def comp_df():
+        c = compensi()
+        if c is None:
+            return None
+        t = build_compensi_table(c)
+        t = t[t["Status compensi"].isin([STATUS_LABELS[x] for x in (input.f_comp_status() or [])])
+              & t["Tipo"].isin([x.title() for x in (input.f_comp_tipo() or [])])]
+        return t.reset_index(drop=True)
+
+    @render.data_frame
+    def comp_table():
+        df = comp_df()
+        if df is None or df.empty:
+            return None
+        df = drop_empty_cols(df, keep=("Status compensi",))
+        styles = [
+            {"rows": list(df.index[df["Status compensi"] == STATUS_LABELS["RICEVUTO"]]), "style": {"background-color": "#E6F7EE"}},
+            {"rows": list(df.index[df["Status compensi"] == STATUS_LABELS["DA_RICEVERE"]]), "style": {"background-color": "#FFF3DC"}},
+        ]
+        return render.DataGrid(display_table(df), selection_mode="rows", filters=False, width="100%", styles=styles)
+
+    def _mark_status(status: str):
+        df = comp_df()
+        sel = comp_table.cell_selection()
+        rows = () if not sel else sel.get("rows", ())
+        if df is None or not rows:
+            ui.notification_show("Seleziona prima uno o più contratti nella tabella.", type="warning", duration=5)
+            return
+        righe = [int(df.loc[i, "Riga"]) for i in rows if i < len(df)]
+        current = dict(rv_status.get())
+        current.update({r: status for r in righe})
+        rv_status.set(current)
+        ui.notification_show(f"{len(righe)} contratt{'o' if len(righe) == 1 else 'i'} segnat{'o' if len(righe) == 1 else 'i'} "
+                             f"come «{STATUS_LABELS[status].lower()}». Scarica l'Excel clienti per conservare la modifica.",
+                             type="message", duration=7)
+
+    @reactive.effect
+    @reactive.event(input.comp_mark_done)
+    def _mark_done():
+        _mark_status("RICEVUTO")
+
+    @reactive.effect
+    @reactive.event(input.comp_mark_todo)
+    def _mark_todo():
+        _mark_status("DA_RICEVERE")
+
+    @render.download_button(filename=lambda: f"Clienti_aggiornato_{datetime.now():%Y%m%d_%H%M}.xlsx")
+    def dl_customers():
+        c = rv_customers.get()
+        yield updated_customers_workbook(c, rv_status.get()) if c is not None else b""
+
+    # -------------------------------------------------------------------------
     # Download
     # -------------------------------------------------------------------------
     def _results_bytes():
         issues = [r.issues for r in (rv_customers.get(), rv_suppliers.get()) if r is not None and len(r.issues)]
-        return results_workbook(comparison(), pd.concat(issues, ignore_index=True) if issues else None, bt())
+        return results_workbook(comparison(), pd.concat(issues, ignore_index=True) if issues else None, bt(),
+                                compensi())
 
     @render.download_button(filename=lambda: f"Confronto_Forniture_{datetime.now():%Y%m%d_%H%M}.xlsx")
     def dl_results():
